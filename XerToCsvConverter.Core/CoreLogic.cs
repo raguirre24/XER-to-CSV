@@ -420,6 +420,16 @@ namespace XerToCsvConverter;
         private FrozenDictionary<string, int>? RawFieldIndexes { get; init; }
         private FrozenDictionary<string, int>? EvaluationFieldIndexes { get; init; }
 
+        private DataRow(string[] fields, string[] rawValues, string sourceFilename, string? sourceToken,
+            string? originalSourceFilename)
+        {
+            Fields = fields;
+            _rawValues = rawValues;
+            SourceFilename = sourceFilename;
+            SourceToken = sourceToken ?? sourceFilename;
+            OriginalSourceFilename = originalSourceFilename ?? SourceFilename;
+        }
+
         public DataRow(string[] Fields, string SourceFilename, string? sourceToken = null,
             string? originalSourceFilename = null)
         {
@@ -429,6 +439,10 @@ namespace XerToCsvConverter;
             SourceToken = sourceToken ?? SourceFilename;
             OriginalSourceFilename = originalSourceFilename ?? SourceFilename;
         }
+
+        internal static DataRow FromOwnedFields(string[] ownedFields, string sourceFilename, string? sourceToken = null,
+            string? originalSourceFilename = null) =>
+            new(ownedFields, ownedFields, sourceFilename, sourceToken, originalSourceFilename);
 
         public string[] Fields { get; init; }
         // Compatibility/public-key namespace, distinct from immutable occurrence identity.
@@ -730,13 +744,17 @@ namespace XerToCsvConverter;
         private const char Delimiter = '\t';
 
         private readonly int _initialTableCapacity;
+        private readonly bool _shareOwnedRowArrays;
+        private readonly ISet<string>? _retainRowsForTables;
 
         public XerParser() { }
 
-        internal XerParser(int initialTableCapacity)
+        internal XerParser(int initialTableCapacity, bool shareOwnedRowArrays = false, ISet<string>? retainRowsForTables = null)
         {
             ArgumentOutOfRangeException.ThrowIfNegativeOrZero(initialTableCapacity);
             _initialTableCapacity = initialTableCapacity;
+            _shareOwnedRowArrays = shareOwnedRowArrays;
+            _retainRowsForTables = retainRowsForTables;
         }
 
         // Parses XER content from a Stream (for in-memory / Blazor scenarios)
@@ -763,13 +781,15 @@ namespace XerToCsvConverter;
                 try
                 {
                     return ParseXerStreamWithEncoding(
-                        readableStream, fileName, sourceToken, selection.Encoding, reportProgressAction, cancellationToken, _initialTableCapacity);
+                        readableStream, fileName, sourceToken, selection.Encoding, reportProgressAction, cancellationToken,
+                        _initialTableCapacity, _shareOwnedRowArrays, _retainRowsForTables);
                 }
                 catch (DecoderFallbackException) when (!selection.HasBom)
                 {
                     readableStream.Position = selection.ContentPosition;
                     return ParseXerStreamWithEncoding(
-                        readableStream, fileName, sourceToken, XerTextEncoding.Windows1252, reportProgressAction, cancellationToken, _initialTableCapacity);
+                        readableStream, fileName, sourceToken, XerTextEncoding.Windows1252, reportProgressAction, cancellationToken,
+                        _initialTableCapacity, _shareOwnedRowArrays, _retainRowsForTables);
                 }
             }
             finally
@@ -808,13 +828,15 @@ namespace XerToCsvConverter;
                 try
                 {
                     return await ParseXerStreamWithEncodingAsync(
-                        readableStream, fileName, sourceToken, selection.Encoding, reportProgressAction, cancellationToken, _initialTableCapacity);
+                        readableStream, fileName, sourceToken, selection.Encoding, reportProgressAction, cancellationToken,
+                        _initialTableCapacity, _shareOwnedRowArrays, _retainRowsForTables);
                 }
                 catch (DecoderFallbackException) when (!selection.HasBom)
                 {
                     readableStream.Position = selection.ContentPosition;
                     return await ParseXerStreamWithEncodingAsync(
-                        readableStream, fileName, sourceToken, XerTextEncoding.Windows1252, reportProgressAction, cancellationToken, _initialTableCapacity);
+                        readableStream, fileName, sourceToken, XerTextEncoding.Windows1252, reportProgressAction, cancellationToken,
+                        _initialTableCapacity, _shareOwnedRowArrays, _retainRowsForTables);
                 }
             }
             finally
@@ -830,13 +852,16 @@ namespace XerToCsvConverter;
             Encoding encoding,
             Action<int, string>? reportProgressAction,
             CancellationToken cancellationToken,
-            int initialTableCapacity)
+            int initialTableCapacity,
+            bool shareOwnedRowArrays = false,
+            ISet<string>? retainRowsForTables = null)
         {
             var fileStore = new XerDataStore();
             string filename = StringInternPool.Intern(fileName);
             int progressReportInterval = Math.Max(1, PerformanceConfig.ProgressReportIntervalLines);
             var localTables = new Dictionary<string, XerTable>(StringComparer.OrdinalIgnoreCase);
             XerTable? currentTable = null;
+            bool retainCurrentTableRows = true;
             int lineCount = 0;
             long fileSize = stream.CanSeek ? stream.Length : 0;
             long bytesRead = 0;
@@ -866,11 +891,13 @@ namespace XerToCsvConverter;
                     await Task.Delay(1, cancellationToken);
                 }
 
-                ParseXerContentLine(line, filename, sourceToken, localTables, ref currentTable, initialTableCapacity);
+                ParseXerContentLine(line, filename, sourceToken, localTables, ref currentTable, ref retainCurrentTableRows,
+                    initialTableCapacity, shareOwnedRowArrays, retainRowsForTables);
             }
 
             foreach ((string _, XerTable table) in localTables)
-                if (table.Headers is not null) fileStore.AddTable(table);
+                if (table.Headers is not null && (retainRowsForTables is null || retainRowsForTables.Contains(table.Name)))
+                    fileStore.AddTable(table);
 
             reportProgressAction?.Invoke(100, $"Finished parsing {filename}");
             return fileStore;
@@ -882,7 +909,10 @@ namespace XerToCsvConverter;
             string sourceToken,
             Dictionary<string, XerTable> localTables,
             ref XerTable? currentTable,
-            int initialTableCapacity)
+            ref bool retainCurrentTableRows,
+            int initialTableCapacity,
+            bool shareOwnedRowArrays,
+            ISet<string>? retainRowsForTables)
         {
             if (string.IsNullOrWhiteSpace(line)) return;
             ReadOnlySpan<char> lineSpan = line.AsSpan();
@@ -896,7 +926,8 @@ namespace XerToCsvConverter;
                     {
                         string currentTableName = StringInternPool.Intern(tableNameSpan);
                         StandardExportPublication.ValidateTableName(currentTableName);
-                        currentTable = new XerTable(currentTableName, initialTableCapacity);
+                        retainCurrentTableRows = retainRowsForTables is null || retainRowsForTables.Contains(currentTableName);
+                        currentTable = new XerTable(currentTableName, retainCurrentTableRows ? initialTableCapacity : 1);
                         localTables[currentTable.Name] = currentTable;
                     }
                     break;
@@ -911,12 +942,14 @@ namespace XerToCsvConverter;
                     }
                     break;
                 case 'R':
-                    if (currentTable?.Headers is not null)
+                    if (retainCurrentTableRows && currentTable?.Headers is not null)
                     {
                         ReadOnlySpan<char> dataLine = lineSpan[2..];
                         if (!dataLine.IsEmpty && dataLine[0] == Delimiter) dataLine = dataLine[1..];
-                        currentTable.AddRow(new DataRow(
-                            FastSplitAndIntern(dataLine, Delimiter, trim: false), filename, sourceToken));
+                        string[] cells = FastSplitAndIntern(dataLine, Delimiter, trim: false);
+                        currentTable.AddRow(shareOwnedRowArrays
+                            ? DataRow.FromOwnedFields(cells, filename, sourceToken)
+                            : new DataRow(cells, filename, sourceToken));
                     }
                     break;
             }
@@ -929,7 +962,9 @@ namespace XerToCsvConverter;
             Encoding encoding,
             Action<int, string>? reportProgressAction,
             CancellationToken cancellationToken,
-            int initialTableCapacity)
+            int initialTableCapacity,
+            bool shareOwnedRowArrays = false,
+            ISet<string>? retainRowsForTables = null)
         {
             var fileStore = new XerDataStore();
             string filename = StringInternPool.Intern(fileName);
@@ -937,6 +972,7 @@ namespace XerToCsvConverter;
 
             var localTables = new Dictionary<string, XerTable>(StringComparer.OrdinalIgnoreCase);
             XerTable? currentTable = null;
+            bool retainCurrentTableRows = true;
             int lineCount = 0;
 
             long fileSize = stream.CanSeek ? stream.Length : 0;
@@ -962,48 +998,13 @@ namespace XerToCsvConverter;
                     }
                 }
 
-                if (string.IsNullOrWhiteSpace(line)) continue;
-                ReadOnlySpan<char> lineSpan = line.AsSpan();
-                if (lineSpan.Length < 2 || lineSpan[0] != '%') continue;
-
-                char typeChar = lineSpan[1];
-                switch (typeChar)
-                {
-                    case 'T':
-                        ReadOnlySpan<char> tableNameSpan = lineSpan[2..].Trim();
-                        if (!tableNameSpan.IsEmpty)
-                        {
-                            string currentTableName = StringInternPool.Intern(tableNameSpan);
-                            StandardExportPublication.ValidateTableName(currentTableName);
-                            currentTable = new XerTable(currentTableName, initialTableCapacity);
-                            localTables[currentTable.Name] = currentTable;
-                        }
-                        break;
-                    case 'F':
-                        if (currentTable != null)
-                        {
-                            ReadOnlySpan<char> fieldsLine = lineSpan[2..];
-                            if (!fieldsLine.IsEmpty && fieldsLine[0] == Delimiter) fieldsLine = fieldsLine[1..];
-                            string[] headers = FastSplitAndIntern(fieldsLine, Delimiter, trim: true);
-                            XerSourceSchema.ValidateHeaders(currentTable.Name, headers);
-                            currentTable.SetHeaders(headers);
-                        }
-                        break;
-                    case 'R':
-                        if (currentTable != null && currentTable.Headers is not null)
-                        {
-                            ReadOnlySpan<char> dataLine = lineSpan[2..];
-                            if (!dataLine.IsEmpty && dataLine[0] == Delimiter) dataLine = dataLine[1..];
-                            string[] values = FastSplitAndIntern(dataLine, Delimiter, trim: false);
-                            currentTable.AddRow(new DataRow(values, filename, sourceToken));
-                        }
-                        break;
-                }
+                ParseXerContentLine(line, filename, sourceToken, localTables, ref currentTable, ref retainCurrentTableRows,
+                    initialTableCapacity, shareOwnedRowArrays, retainRowsForTables);
             }
 
             foreach (var kvp in localTables)
             {
-                if (kvp.Value.Headers is not null)
+                if (kvp.Value.Headers is not null && (retainRowsForTables is null || retainRowsForTables.Contains(kvp.Value.Name)))
                 {
                     fileStore.AddTable(kvp.Value);
                 }

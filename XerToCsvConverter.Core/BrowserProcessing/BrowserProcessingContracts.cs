@@ -55,7 +55,7 @@ internal sealed record BrowserResult
     public long ZipBytes { get; init; }
     public long ZipBufferCapacityBytes { get; init; }
     public int RetainedSourceCount { get; init; }
-    [JsonIgnore] public MemoryStream? ZipContent { get; init; }
+    [JsonIgnore] public ChunkedMemoryStream? ZipContent { get; init; }
 }
 
 [JsonSourceGenerationOptions(PropertyNamingPolicy = JsonKnownNamingPolicy.CamelCase, PropertyNameCaseInsensitive = true, IncludeFields = true)]

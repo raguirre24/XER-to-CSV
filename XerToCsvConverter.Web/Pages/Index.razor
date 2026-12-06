@@ -198,7 +198,7 @@
                         <div class="info-banner">
                             Existing filenames are preserved. The manifest generates the canonical report identity and update month-end.
                             Programme Review web limit: @MaxBrowserFiles files, @MaxBrowserFileMegabytes MB each,
-                            @MaxBrowserTotalMegabytes MB total. Large histories require a 64-bit desktop browser with sufficient memory.
+                            @MaxBrowserTotalMegabytes MB retained total (@MaxBrowserUploadedMegabytes MB uploaded). Large histories require a 64-bit desktop browser with sufficient memory.
                         </div>
                     }
                 </div>
@@ -376,14 +376,16 @@
 </div>
 
 @code {
-    private const int MaxBrowserFiles = 24;
-    private const int MaxBrowserFileMegabytes = 128;
-    private const int MaxBrowserTotalMegabytes = 256;
-    private const long MaxBrowserFileBytes = MaxBrowserFileMegabytes * 1024L * 1024L;
-    private const long MaxBrowserTotalBytes = MaxBrowserTotalMegabytes * 1024L * 1024L;
-    private const int MaxStandardFiles = 20;
-    private const long MaxStandardFileBytes = 100L * 1024 * 1024;
-    private const long BrowserWarningBytes = 64L * 1024 * 1024;
+    private const int MaxBrowserFiles = BrowserMemoryLimits.MaxFiles;
+    private const int MaxBrowserFileMegabytes = BrowserMemoryLimits.MaxFileMegabytes;
+    private const int MaxBrowserTotalMegabytes = BrowserMemoryLimits.MaxTotalMegabytes;
+    private const int MaxBrowserUploadedMegabytes = BrowserMemoryLimits.MaxUploadedTotalMegabytes;
+    private const long MaxBrowserFileBytes = BrowserMemoryLimits.MaxFileBytes;
+    private const long MaxBrowserTotalBytes = BrowserMemoryLimits.MaxTotalBytes;
+    private const long MaxBrowserUploadedBytes = BrowserMemoryLimits.MaxUploadedTotalBytes;
+    private const int MaxStandardFiles = BrowserMemoryLimits.MaxStandardFiles;
+    private const long MaxStandardFileBytes = BrowserMemoryLimits.MaxStandardFileBytes;
+    private const long BrowserWarningBytes = BrowserMemoryLimits.HighMemoryWarningBytes;
 
     private enum ExportProfile { Standard, ProgrammeReview, TenderReview }
 
@@ -451,6 +453,8 @@
             bool tenderReview = _exportProfile == ExportProfile.TenderReview;
             int maximumFiles = programmeReview || tenderReview ? MaxBrowserFiles : MaxStandardFiles;
             long maximumFileBytes = programmeReview || tenderReview ? MaxBrowserFileBytes : MaxStandardFileBytes;
+            long maximumTotalBytes = programmeReview ? MaxBrowserUploadedBytes : MaxBrowserTotalBytes;
+            int maximumTotalMegabytes = programmeReview ? MaxBrowserUploadedMegabytes : MaxBrowserTotalMegabytes;
             IReadOnlyList<IBrowserFile> selectedFiles = e.GetMultipleFiles(maximumFiles);
             string addedLocalStatusDate = await CaptureBrowserLocalDateForUploadAsync(tenderReview);
             batch.Token.ThrowIfCancellationRequested();
@@ -470,8 +474,8 @@
                     throw new InvalidOperationException($"This profile accepts at most {maximumFiles} XER files.");
                 if (browserFile.Size > maximumFileBytes)
                     throw new InvalidOperationException($"{browserFile.Name} is larger than this profile's {maximumFileBytes / (1024 * 1024)} MB per-file limit.");
-                if (totalBytes + browserFile.Size > MaxBrowserTotalBytes)
-                    throw new InvalidOperationException($"The selected history exceeds the {MaxBrowserTotalMegabytes} MB browser limit. Use the Windows app for larger histories.");
+                if (totalBytes + browserFile.Size > maximumTotalBytes)
+                    throw new InvalidOperationException($"The selected history exceeds the {maximumTotalMegabytes} MB browser limit. Use the Windows app for larger histories.");
                 string sourceToken = _uploads.NextSourceToken(batch);
                 registered.Add(sourceToken);
                 BrowserResult metadata = await _engine!.RegisterAsync(new BrowserSource(sourceToken, browserFile.Name, browserFile.Size), index, batch.Token);
@@ -495,7 +499,7 @@
             committed = _uploads.TryCommit(batch, () =>
             {
                 BrowserUploadSession.ValidateCombined(_uploadedFiles.Concat(pending).Select(file => new BrowserUploadDescriptor(file.Name, file.Size)),
-                    maximumFiles, maximumFileBytes, MaxBrowserTotalBytes, allowRepeatedNames: !programmeReview);
+                    maximumFiles, maximumFileBytes, maximumTotalBytes, allowRepeatedNames: !programmeReview);
                 if (pending.Count > 0) { _uploadedFiles.AddRange(pending); ClearResults(keepLog: false); }
             });
             if (!committed) return;
@@ -712,8 +716,8 @@
         UploadedFile? oversized = _uploadedFiles.FirstOrDefault(file => file.Size > MaxBrowserFileBytes);
         if (oversized is not null)
         { error = $"{oversized.Name} exceeds the {MaxBrowserFileMegabytes} MB Programme Review browser limit. Use the Windows app."; return false; }
-        if (_uploadedFiles.Sum(file => file.Size) > MaxBrowserTotalBytes)
-        { error = $"This history exceeds the {MaxBrowserTotalMegabytes} MB Programme Review browser limit. Use the Windows app."; return false; }
+        if (_uploadedFiles.Sum(file => file.Size) > MaxBrowserUploadedBytes)
+        { error = $"This uploaded history exceeds the {MaxBrowserUploadedMegabytes} MB Programme Review browser limit. Use the Windows app."; return false; }
 
         var snapshots = new List<ProgrammeReviewSnapshot>(_uploadedFiles.Count);
         foreach (UploadedFile file in _uploadedFiles)
@@ -741,7 +745,7 @@
             });
         }
 
-        request = new ProgrammeReviewBundleRequest
+        var candidate = new ProgrammeReviewBundleRequest
         {
             ProjectCode = projectCode,
             ProjectName = _projectName.Trim(),
@@ -749,6 +753,26 @@
             ExportedAtUtc = DateTimeOffset.UtcNow,
             Snapshots = snapshots
         };
+        try
+        {
+            ResolvedProgrammeReviewRequest resolved = ProgrammeReviewNaming.Resolve(
+                candidate,
+                snapshot => string.IsNullOrWhiteSpace(snapshot.SourceSha256) ? new string('0', 64) : snapshot.SourceSha256);
+            var sizeByName = _uploadedFiles.ToDictionary(file => file.Name, file => file.Size, StringComparer.OrdinalIgnoreCase);
+            long retainedBytes = resolved.Snapshots.Sum(snapshot => sizeByName[snapshot.OriginalXerFilename]);
+            if (retainedBytes > MaxBrowserTotalBytes)
+            {
+                error = $"The retained snapshots exceed the {MaxBrowserTotalMegabytes} MB Programme Review browser limit. Use the Windows app.";
+                return false;
+            }
+        }
+        catch (ProgrammeReviewValidationException ex)
+        {
+            error = ex.Message;
+            return false;
+        }
+
+        request = candidate;
         return true;
     }
 

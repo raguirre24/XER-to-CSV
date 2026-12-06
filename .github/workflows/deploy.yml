@@ -61,6 +61,24 @@ jobs:
           grep -q 'base href="/XER-to-CSV/"' release/wwwroot/index.html
           grep -qF "$GITHUB_SHA" release/wwwroot/index.html
           grep -qF "$GITHUB_SHA" release/wwwroot/worker/main.js
+          node -e '
+            const fs = require("fs");
+            for (const wasmPath of [
+              "release/wwwroot/_framework/dotnet.native.wasm",
+              "release/wwwroot/worker/_framework/dotnet.native.wasm"
+            ]) {
+              const buf = fs.readFileSync(wasmPath);
+              let off = 8;
+              const uleb = () => { let r = 0, s = 0, b; do { b = buf[off++]; r |= (b & 0x7f) << s; s += 7; } while (b & 0x80); return r >>> 0; };
+              let maxPages = null;
+              while (off < buf.length) {
+                const id = buf[off++], size = uleb(), end = off + size;
+                if (id === 5) { uleb(); const flags = uleb(); uleb(); if (flags & 1) maxPages = uleb(); break; }
+                off = end;
+              }
+              if (maxPages !== 65535) throw new Error(`${wasmPath} expected maxPages 65535 (~4 GiB), got ${maxPages}`);
+            }
+          '
 
       - name: Add .nojekyll
         run: touch release/wwwroot/.nojekyll

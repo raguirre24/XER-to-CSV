@@ -36,12 +36,17 @@ internal sealed record XerSourceIdentity(string SourceToken, string OriginalFile
         return result;
     }
 
-    internal XerDataStore ApplyTo(XerDataStore source)
+    internal XerDataStore ApplyTo(XerDataStore source, ISet<string>? includeTables = null)
     {
         var result = new XerDataStore();
         foreach (string name in source.TableNames)
         {
             XerTable input = source.GetTable(name)!;
+            if (includeTables is not null)
+            {
+                XerSourceSchema.ValidateHeaders(name, input.Headers);
+                if (!includeTables.Contains(name)) continue;
+            }
             var table = new XerTable(name, Math.Max(1, input.RowCount));
             if (input.Headers is not null) table.SetHeaders(input.Headers.ToArray());
             foreach (DataRow row in input.Rows)

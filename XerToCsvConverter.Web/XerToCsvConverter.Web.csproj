@@ -4,6 +4,9 @@
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>
     <RootNamespace>XerToCsvConverter.Web</RootNamespace>
+    <WasmBuildNative Condition="'$(WasmBuildNative)' == ''">true</WasmBuildNative>
+    <EmccMaximumHeapSize>4294901760</EmccMaximumHeapSize>
+    <BlazorWebAssemblyJiterpreter>false</BlazorWebAssemblyJiterpreter>
   </PropertyGroup>
   <ItemGroup>
     <ProjectReference Include="..\XerToCsvConverter.Core\XerToCsvConverter.Core.csproj" />

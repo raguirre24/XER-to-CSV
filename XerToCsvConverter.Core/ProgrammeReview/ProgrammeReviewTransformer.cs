@@ -29,7 +29,6 @@ internal sealed class ProgrammeReviewTransformer
     private readonly Dictionary<string, HashSet<string>> _projectNativeIdsBySource = new(StringComparer.OrdinalIgnoreCase);
     private readonly ReviewDataQualityCollector _quality;
     private readonly ReviewValueNormalizationCache _normalization = new();
-    private readonly Dictionary<IReadOnlyDictionary<string, string>, ReviewRowEvidence> _outputEvidence = new(ReferenceEqualityComparer.Instance);
 
     internal XerTable DataQualityTable { get; private set; } = null!;
 
@@ -49,26 +48,14 @@ internal sealed class ProgrammeReviewTransformer
         using var phase = ParserOperationTelemetry.Measure(ParserOperationPhase.Transformation, "programme review tables");
         ValidateProjectsPerSnapshot();
         var transformer = XerTransformer.ForExportOperation(_dataStore);
-        var enhanced = new Dictionary<string, XerTable?>(StringComparer.OrdinalIgnoreCase)
-        {
-            [EnhancedTableNames.XerTask01] = ParserOperationTelemetry.Time(ParserOperationPhase.Transformation, EnhancedTableNames.XerTask01, () => transformer.Create01XerTaskTable()),
-            [EnhancedTableNames.XerProject02] = ParserOperationTelemetry.Time(ParserOperationPhase.Transformation, EnhancedTableNames.XerProject02, () => transformer.Create02XerProject()),
-            [EnhancedTableNames.XerProjWbs03] = ParserOperationTelemetry.Time(ParserOperationPhase.Transformation, EnhancedTableNames.XerProjWbs03, () => transformer.Create03XerProjWbsTable()),
-            [EnhancedTableNames.XerPredecessor06] = ParserOperationTelemetry.Time(ParserOperationPhase.Transformation, EnhancedTableNames.XerPredecessor06, () => transformer.Create06XerPredecessor(new ConcurrentDictionary<string, XerTable>())),
-            [EnhancedTableNames.XerActvType07] = ParserOperationTelemetry.Time(ParserOperationPhase.Transformation, EnhancedTableNames.XerActvType07, () => transformer.Create07XerActvType()),
-            [EnhancedTableNames.XerActvCode08] = ParserOperationTelemetry.Time(ParserOperationPhase.Transformation, EnhancedTableNames.XerActvCode08, () => transformer.Create08XerActvCode()),
-            [EnhancedTableNames.XerTaskActv09] = ParserOperationTelemetry.Time(ParserOperationPhase.Transformation, EnhancedTableNames.XerTaskActv09, () => transformer.Create09XerTaskActv()),
-            [EnhancedTableNames.XerCalendar10] = ParserOperationTelemetry.Time(ParserOperationPhase.Transformation, EnhancedTableNames.XerCalendar10, () => transformer.Create10XerCalendar()),
-            [EnhancedTableNames.XerCalendarDetailed11] = ParserOperationTelemetry.Time(ParserOperationPhase.Transformation, EnhancedTableNames.XerCalendarDetailed11, () => transformer.Create11XerCalendarDetailed()),
-            [EnhancedTableNames.XerRsrc12] = ParserOperationTelemetry.Time(ParserOperationPhase.Transformation, EnhancedTableNames.XerRsrc12, () => transformer.Create12XerRsrc()),
-            [EnhancedTableNames.XerResourceDist15] = ParserOperationTelemetry.Time(ParserOperationPhase.Transformation, EnhancedTableNames.XerResourceDist15, () => transformer.Create15XerResourceDistribution())
-        };
-        ValidateTransformOutcomes(enhanced, transformer);
 
         ProgrammeReviewTableContract taskContract = ProgrammeReviewContract.GetTable("01_XER_TASK");
+        XerTable? taskSource = GenerateEnhancedTable(transformer, taskContract);
         IReadOnlyList<ProgrammeReviewOutputRow> taskRows = BuildTaskRows(
-            RequireEnhancedTable(enhanced, taskContract), taskContract, cancellationToken);
-        var result = new List<ProgrammeReviewOutputTable>
+            RequireEnhancedTable(taskSource, taskContract), taskContract, cancellationToken);
+        _quality.ReleaseTableEvidence(taskSource);
+        taskSource = null;
+        var result = new List<ProgrammeReviewOutputTable>(ProgrammeReviewContract.Tables.Count)
         {
             new(taskContract, Sort(taskContract, taskRows))
         };
@@ -76,10 +63,11 @@ internal sealed class ProgrammeReviewTransformer
         foreach (ProgrammeReviewTableContract contract in ProgrammeReviewContract.Tables.Skip(1))
         {
             cancellationToken.ThrowIfCancellationRequested();
-            enhanced.TryGetValue(contract.EnhancedTableName, out XerTable? source);
+            XerTable? source = GenerateEnhancedTable(transformer, contract);
             IReadOnlyList<ProgrammeReviewOutputRow> rows = source is null
                 ? Array.Empty<ProgrammeReviewOutputRow>()
                 : BuildProjectedRows(source, contract, cancellationToken);
+            _quality.ReleaseTableEvidence(source);
             result.Add(new ProgrammeReviewOutputTable(contract, Sort(contract, rows)));
         }
 
@@ -179,11 +167,11 @@ internal sealed class ProgrammeReviewTransformer
         return retained;
     }
 
-    private XerTable RequireEnhancedTable(
-        IReadOnlyDictionary<string, XerTable?> enhanced,
+    private static XerTable RequireEnhancedTable(
+        XerTable? table,
         ProgrammeReviewTableContract contract)
     {
-        if (!enhanced.TryGetValue(contract.EnhancedTableName, out XerTable? table) || table is null)
+        if (table is null)
             throw new ProgrammeReviewValidationException(
                 $"Required enhanced source table '{contract.EnhancedTableName}' could not be generated. TASK, PROJECT and CALENDAR data are prerequisites.");
         return table;
@@ -195,7 +183,8 @@ internal sealed class ProgrammeReviewTransformer
         CancellationToken cancellationToken)
     {
         using var phase = ParserOperationTelemetry.Measure(ParserOperationPhase.Transformation, "programme task projection/history");
-        var rows = new List<TaskRow>();
+        var rows = new List<TaskRow>(source.RowCount);
+        ReviewRowSchema schema = ReviewRowSchema.For(contract, contract.Columns, column => column.Name);
         IReadOnlyDictionary<string, int> projectionIndexes = ReviewProjectionAccess.Bind(source,
             contract.Columns, column => column.Name, column => column.SourceAliases);
         foreach (DataRow dataRow in source.Rows)
@@ -207,14 +196,15 @@ internal sealed class ProgrammeReviewTransformer
             var reader = new EnhancedRowReader(source, dataRow, projectionIndexes);
             ReviewRowEvidence evidence = _quality.ForRow(source, dataRow);
             string context = $"{contract.TableName}/{snapshot.OriginalXerFilename}";
-            var values = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            ReviewRowValues values = schema.CreateRow();
 
-            foreach (ProgrammeReviewColumn column in contract.Columns)
+            for (int columnIndex = 0; columnIndex < contract.Columns.Count; columnIndex++)
             {
+                ProgrammeReviewColumn column = contract.Columns[columnIndex];
                 if (TaskHistoryColumns.Contains(column.Name)) continue;
 
                 string raw = reader.Get(column);
-                values[column.Name] = _quality.Evaluate(evidence, column.Name, raw, () =>
+                values.SetAt(columnIndex, _quality.Evaluate(evidence, column.Name, raw, () =>
                 {
                     string selected = column.Name switch
                     {
@@ -228,7 +218,7 @@ internal sealed class ProgrammeReviewTransformer
                         _ => raw
                     };
                     return ProgrammeReviewCsv.Normalize(selected, column, context, _normalization);
-                });
+                }));
             }
 
             string nativeProjectId = _quality.Evaluate(evidence, "proj_id_key", reader.Get("proj_id_key"),
@@ -238,13 +228,12 @@ internal sealed class ProgrammeReviewTransformer
                 _quality.Warn(evidence, "REVIEW_PROJECT_REFERENCE_INVALID",
                     $"TASK proj_id '{nativeProjectId}' does not match the governed source PROJECT identity.", "proj_id_key", reader.Get("proj_id_key"));
 
-            rows.Add(new TaskRow(snapshot, values));
-            _outputEvidence[values] = evidence;
+            rows.Add(new TaskRow(snapshot, values, evidence));
         }
 
         PopulateHistory(rows);
         return rows.Select(row => new ProgrammeReviewOutputRow(row.Snapshot,
-            Finalize(contract, row.Values, normalizeHistory: true))).ToArray();
+            Finalize(contract, row.Values, row.Evidence, normalizeHistory: true), row.Evidence)).ToArray();
     }
 
     private IReadOnlyList<ProgrammeReviewOutputRow> BuildProjectedRows(
@@ -257,7 +246,8 @@ internal sealed class ProgrammeReviewTransformer
         // must not prevent the fixed header-only optional output; required-table
         // coverage remains enforced after projection.
         if (source.Rows.Count == 0) return Array.Empty<ProgrammeReviewOutputRow>();
-        var rows = new List<ProgrammeReviewOutputRow>();
+        var rows = new List<ProgrammeReviewOutputRow>(source.RowCount);
+        ReviewRowSchema schema = ReviewRowSchema.For(contract, contract.Columns, column => column.Name);
         IReadOnlyDictionary<string, int> projectionIndexes = ReviewProjectionAccess.Bind(source,
             contract.Columns, column => column.Name, column => column.SourceAliases);
 
@@ -270,15 +260,16 @@ internal sealed class ProgrammeReviewTransformer
             ReviewRowEvidence evidence = _quality.ForRow(source, dataRow);
 
             string context = $"{contract.TableName}/{snapshot.OriginalXerFilename}";
-            var values = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-            foreach (ProgrammeReviewColumn column in contract.Columns)
+            ReviewRowValues values = schema.CreateRow();
+            for (int columnIndex = 0; columnIndex < contract.Columns.Count; columnIndex++)
             {
+                ProgrammeReviewColumn column = contract.Columns[columnIndex];
                 string original = reader.Get(column);
                 if (column.Name is not ("ProjectCode" or "monthupdate" or "MonthUpdate" or "last_recalc_date")
                     && !reader.HasColumn(column))
                     _quality.Warn(evidence, "REVIEW_SOURCE_COLUMN_MISSING",
                         "The source column is unavailable; the row is preserved with a blank projected cell.", column.Name);
-                values[column.Name] = _quality.Evaluate(evidence, column.Name, original, () =>
+                values.SetAt(columnIndex, _quality.Evaluate(evidence, column.Name, original, () =>
                 {
                     string raw = column.Name switch
                     {
@@ -298,7 +289,7 @@ internal sealed class ProgrammeReviewTransformer
                         raw = "hours";
 
                     return ProgrammeReviewCsv.Normalize(raw, column, context, _normalization);
-                });
+                }));
             }
 
             if (contract.TableName == "02_XER_PROJECT")
@@ -308,8 +299,7 @@ internal sealed class ProgrammeReviewTransformer
                 else
                     ValidateDataDate(reader, snapshot, context, "last_recalc_date");
             }
-            _outputEvidence[values] = evidence;
-            rows.Add(new ProgrammeReviewOutputRow(snapshot, Finalize(contract, values)));
+            rows.Add(new ProgrammeReviewOutputRow(snapshot, Finalize(contract, values, evidence), evidence));
         }
         return rows;
     }
@@ -326,7 +316,7 @@ internal sealed class ProgrammeReviewTransformer
             .Where(g => string.IsNullOrWhiteSpace(g.Key) || g.Count() > 1)
             .SelectMany(g => g.Select(r => r["task_code"]));
         ambiguousCodes.UnionWith(duplicateIds);
-        var invalidHistoryCodes = rows.Where(r => _quality.HasInvalidColumn(_outputEvidence[r.Values],
+        var invalidHistoryCodes = rows.Where(r => _quality.HasInvalidColumn(r.Evidence,
             "Start", "Finish", "early_start_date", "early_end_date", "late_end_date", "remaining_duration", "status_code")
                 || r["status_code"] is not ("Not Started" or "In Progress" or "Complete")
                 || Number(r, "remaining_duration") is < 0m)
@@ -335,7 +325,7 @@ internal sealed class ProgrammeReviewTransformer
         {
             foreach (string column in TaskHistoryColumns) row[column] = string.Empty;
             bool ambiguous = ambiguousCodes.Contains(row["task_code"]);
-            _quality.Warn(_outputEvidence[row.Values], ambiguous ? "REVIEW_HISTORY_AMBIGUOUS" : "REVIEW_HISTORY_INPUT_INVALID",
+            _quality.Warn(row.Evidence, ambiguous ? "REVIEW_HISTORY_AMBIGUOUS" : "REVIEW_HISTORY_INPUT_INVALID",
                 ambiguous
                     ? "History is blank because activity business identity or native task identity is blank or duplicated in a snapshot; no occurrence was selected or discarded."
                     : "History is blank because a source endpoint or other required history input is invalid in this activity's snapshot chain; invalid evidence is not treated as zero variance.",
@@ -472,20 +462,33 @@ internal sealed class ProgrammeReviewTransformer
         }
     }
 
-    private void ValidateTransformOutcomes(IDictionary<string, XerTable?> enhanced,
-        XerTransformer transformer)
+    private static XerTable? GenerateEnhancedTable(XerTransformer transformer, ProgrammeReviewTableContract contract)
     {
-        using var phase = ParserOperationTelemetry.Measure(ParserOperationPhase.StandaloneValidation, "programme transform outcomes");
-        foreach (var pair in enhanced.ToArray())
+        string key = contract.EnhancedTableName;
+        XerTable? table = key switch
         {
-            if (pair.Value is not null) continue;
-            bool required = ProgrammeReviewContract.Tables.Any(t => t.EnhancedTableName == pair.Key && t.SourceRequired);
+            EnhancedTableNames.XerTask01 => ParserOperationTelemetry.Time(ParserOperationPhase.Transformation, EnhancedTableNames.XerTask01, () => transformer.Create01XerTaskTable()),
+            EnhancedTableNames.XerProject02 => ParserOperationTelemetry.Time(ParserOperationPhase.Transformation, EnhancedTableNames.XerProject02, () => transformer.Create02XerProject()),
+            EnhancedTableNames.XerProjWbs03 => ParserOperationTelemetry.Time(ParserOperationPhase.Transformation, EnhancedTableNames.XerProjWbs03, () => transformer.Create03XerProjWbsTable()),
+            EnhancedTableNames.XerPredecessor06 => ParserOperationTelemetry.Time(ParserOperationPhase.Transformation, EnhancedTableNames.XerPredecessor06, () => transformer.Create06XerPredecessor(new ConcurrentDictionary<string, XerTable>())),
+            EnhancedTableNames.XerActvType07 => ParserOperationTelemetry.Time(ParserOperationPhase.Transformation, EnhancedTableNames.XerActvType07, () => transformer.Create07XerActvType()),
+            EnhancedTableNames.XerActvCode08 => ParserOperationTelemetry.Time(ParserOperationPhase.Transformation, EnhancedTableNames.XerActvCode08, () => transformer.Create08XerActvCode()),
+            EnhancedTableNames.XerTaskActv09 => ParserOperationTelemetry.Time(ParserOperationPhase.Transformation, EnhancedTableNames.XerTaskActv09, () => transformer.Create09XerTaskActv()),
+            EnhancedTableNames.XerCalendar10 => ParserOperationTelemetry.Time(ParserOperationPhase.Transformation, EnhancedTableNames.XerCalendar10, () => transformer.Create10XerCalendar()),
+            EnhancedTableNames.XerCalendarDetailed11 => ParserOperationTelemetry.Time(ParserOperationPhase.Transformation, EnhancedTableNames.XerCalendarDetailed11, () => transformer.Create11XerCalendarDetailed()),
+            EnhancedTableNames.XerRsrc12 => ParserOperationTelemetry.Time(ParserOperationPhase.Transformation, EnhancedTableNames.XerRsrc12, () => transformer.Create12XerRsrc()),
+            EnhancedTableNames.XerResourceDist15 => ParserOperationTelemetry.Time(ParserOperationPhase.Transformation, EnhancedTableNames.XerResourceDist15, () => transformer.Create15XerResourceDistribution()),
+            _ => null
+        };
+        using (ParserOperationTelemetry.Measure(ParserOperationPhase.StandaloneValidation, "programme transform outcomes"))
+        {
             // Optional absence is a normal header-only contract. A required or
             // failed transformation is recovered through the shared row-preserving
             // Core recovery path, with original source evidence in its warnings.
-            if (required || transformer.GetGenerationFailure(pair.Key) is not null)
-                enhanced[pair.Key] = transformer.RecoverEnhancedTable(pair.Key);
+            if (table is null && (contract.SourceRequired || transformer.GetGenerationFailure(key) is not null))
+                table = transformer.RecoverEnhancedTable(key);
         }
+        return table;
     }
 
     private bool IsMultiProjectSource(ResolvedProgrammeReviewSnapshot snapshot) =>
@@ -598,7 +601,7 @@ internal sealed class ProgrammeReviewTransformer
             string value = row.Values[column];
             if (allowBlank && value.Length == 0) continue;
             if (!valid.Contains(value))
-                _quality.Warn(_outputEvidence[row.Values], "REVIEW_REFERENCE_UNRESOLVED",
+                _quality.Warn(row.Evidence, "REVIEW_REFERENCE_UNRESOLVED",
                     $"{table.Contract.TableName}.{column} contains an orphan or blank key '{value}'; the row is preserved.", column, value);
         }
     }
@@ -638,19 +641,21 @@ internal sealed class ProgrammeReviewTransformer
 
     private IReadOnlyDictionary<string, string> Finalize(
         ProgrammeReviewTableContract contract,
-        Dictionary<string, string> values,
+        ReviewRowValues values,
+        ReviewRowEvidence evidence,
         bool normalizeHistory = false)
     {
-        foreach (ProgrammeReviewColumn column in contract.Columns)
+        for (int index = 0; index < contract.Columns.Count; index++)
         {
-            values.TryGetValue(column.Name, out string? raw);
+            ProgrammeReviewColumn column = contract.Columns[index];
+            string raw = values.GetAt(index);
             // Cells were assessed before projection. A blank rejected cell must
             // not be rejected again by the fixed contract's required-cell rule.
-            values[column.Name] = string.IsNullOrWhiteSpace(raw) ? string.Empty
+            values.SetAt(index, string.IsNullOrWhiteSpace(raw) ? string.Empty
                 : normalizeHistory && TaskHistoryColumns.Contains(column.Name)
-                    ? _quality.Evaluate(_outputEvidence[values], column.Name, raw,
+                    ? _quality.Evaluate(evidence, column.Name, raw,
                         () => ProgrammeReviewCsv.Normalize(raw, column, contract.TableName, _normalization))
-                    : raw;
+                    : raw);
         }
         return values;
     }
@@ -662,7 +667,7 @@ internal sealed class ProgrammeReviewTransformer
             bool missing = group.Any(r => columns.Any(c => string.IsNullOrWhiteSpace(r.Values[c])));
             if (!missing && group.Count() == 1) continue;
             foreach (ProgrammeReviewOutputRow row in group)
-                _quality.Warn(_outputEvidence[row.Values], "REVIEW_KEY_AMBIGUOUS",
+                _quality.Warn(row.Evidence, "REVIEW_KEY_AMBIGUOUS",
                     "The review key is blank or duplicated; every source occurrence is preserved. Consumer key uniqueness must be repaired upstream.",
                     string.Join(',', columns), group.Key);
         }
@@ -756,14 +761,16 @@ internal sealed class ProgrammeReviewTransformer
 
     private sealed class TaskRow
     {
-        internal TaskRow(ResolvedProgrammeReviewSnapshot snapshot, Dictionary<string, string> values)
+        internal TaskRow(ResolvedProgrammeReviewSnapshot snapshot, ReviewRowValues values, ReviewRowEvidence evidence)
         {
             Snapshot = snapshot;
             Values = values;
+            Evidence = evidence;
         }
 
         internal ResolvedProgrammeReviewSnapshot Snapshot { get; }
-        internal Dictionary<string, string> Values { get; }
+        internal ReviewRowValues Values { get; }
+        internal ReviewRowEvidence Evidence { get; }
         internal string this[string column]
         {
             get => Values.TryGetValue(column, out string? value) ? value : string.Empty;

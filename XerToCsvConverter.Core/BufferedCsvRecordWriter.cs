@@ -20,7 +20,14 @@ internal sealed class BufferedCsvRecordWriter(TextWriter writer)
     internal void WriteProjected(IReadOnlyList<string> names, IReadOnlyDictionary<string, string> values)
     {
         Begin();
-        foreach (string name in names) Append(values[name]);
+        if (values is ReviewRowValues rowValues && rowValues.MatchesColumns(names))
+        {
+            foreach (string cell in rowValues.OrderedValues) Append(cell);
+        }
+        else
+        {
+            foreach (string name in names) Append(values[name]);
+        }
         End();
     }
 

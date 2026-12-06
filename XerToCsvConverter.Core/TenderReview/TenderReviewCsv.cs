@@ -6,7 +6,8 @@ namespace XerToCsvConverter.TenderReview;
 
 internal sealed record TenderReviewOutputRow(
     ResolvedTenderReviewSource Source,
-    IReadOnlyDictionary<string, string> Values);
+    IReadOnlyDictionary<string, string> Values,
+    ReviewRowEvidence Evidence = default);
 
 internal sealed record TenderReviewOutputTable(
     TenderReviewTableContract Contract,
@@ -99,7 +100,7 @@ internal static class TenderReviewCsv
         CancellationToken cancellationToken)
     {
         using var writer = CreateWriter(stream);
-        string[] names = table.Contract.Columns.Select(column => column.Name).ToArray();
+        string[] names = ReviewRowSchema.For(table.Contract, table.Contract.Columns, column => column.Name).ColumnNames;
         var records = new BufferedCsvRecordWriter(writer);
         records.WriteHeader(names);
         foreach (TenderReviewOutputRow row in table.Rows)

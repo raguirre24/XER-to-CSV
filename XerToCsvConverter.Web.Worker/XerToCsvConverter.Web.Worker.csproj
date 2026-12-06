@@ -7,6 +7,8 @@
     <Nullable>enable</Nullable>
     <WasmEnableThreads>false</WasmEnableThreads>
     <RunAOTCompilation>false</RunAOTCompilation>
+    <WasmBuildNative Condition="'$(WasmBuildNative)' == ''">true</WasmBuildNative>
+    <EmccMaximumHeapSize>4294901760</EmccMaximumHeapSize>
   </PropertyGroup>
   <ItemGroup>
     <ProjectReference Include="..\XerToCsvConverter.Core\XerToCsvConverter.Core.csproj" />

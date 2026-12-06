@@ -35,19 +35,19 @@ namespace XerToCsvConverter.Web.Worker
             {
                 BrowserResult result = await Session.RunAsync(job, new InlineProgress<ProcessingService.DetailedProgress>(p =>
                     ReportProgress(job.JobId, JsonSerializer.Serialize(p, BrowserJsonContext.Default.DetailedProgress))), cancellation.Token);
-                using MemoryStream? zip = result.ZipContent;
+                using ChunkedMemoryStream? zip = result.ZipContent;
                 if (zip is not null)
                 {
                     const int chunkSize = 256 * 1024;
                     var pending = new Queue<Task>();
                     var transfer = Stopwatch.StartNew();
-                    byte[] bytes = zip.GetBuffer();
-                    int length = checked((int)zip.Length);
+                    byte[] transferBuffer = new byte[chunkSize];
                     int sequence = 0;
-                    for (int offset = 0; offset < length; offset += chunkSize)
+                    int bytesRead;
+                    while ((bytesRead = zip.ReadAndRelease(transferBuffer)) > 0)
                     {
                         cancellation.Token.ThrowIfCancellationRequested();
-                        SendZipChunk(job.JobId, sequence, bytes.AsSpan(offset, Math.Min(chunkSize, length - offset)));
+                        SendZipChunk(job.JobId, sequence, transferBuffer.AsSpan(0, bytesRead));
                         pending.Enqueue(WaitForAcknowledgement(job.JobId, sequence++));
                         if (pending.Count >= 2) await pending.Dequeue();
                     }
@@ -63,6 +63,12 @@ namespace XerToCsvConverter.Web.Worker
                 // evidence is serialized once, without embedding its own elapsed time.
                 ReportResultMetrics(job.JobId, serialization.Elapsed.TotalMilliseconds, Encoding.UTF8.GetByteCount(json));
                 return json;
+            }
+            catch (OutOfMemoryException ex)
+            {
+                throw new InvalidOperationException(
+                    "Browser WebAssembly memory was exhausted while processing these XER schedules. Close unused browser tabs and retry, or use the Windows desktop / CLI tool for very large histories.",
+                    ex);
             }
             finally { ReadHashes.Clear(); _active = null; }
         }

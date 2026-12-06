@@ -3,7 +3,8 @@ namespace XerToCsvConverter.BrowserProcessing;
 /// <summary>A private, operation-independent cache of raw parsed sources. Views are rebound per job.</summary>
 internal sealed class ParsedSourceCache
 {
-    internal const long DefaultBudgetBytes = 256L * 1024 * 1024;
+    internal const long DefaultBudgetBytes = BrowserMemoryLimits.DefaultParsedCacheBudgetBytes;
+    internal const long MaxBudgetBytes = BrowserMemoryLimits.MaxParsedCacheBudgetBytes;
     private readonly Dictionary<Key, Entry> _entries = new();
     private readonly LinkedList<Key> _lru = new();
     public long BudgetBytes { get; private set; }
@@ -14,7 +15,7 @@ internal sealed class ParsedSourceCache
 
     public void SetBudget(long bytes)
     {
-        if (bytes < 0 || bytes > DefaultBudgetBytes) throw new ArgumentOutOfRangeException(nameof(bytes));
+        if (bytes < 0 || bytes > MaxBudgetBytes) throw new ArgumentOutOfRangeException(nameof(bytes));
         BudgetBytes = bytes;
         EvictToFit(0);
     }

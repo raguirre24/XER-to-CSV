@@ -29,7 +29,6 @@ internal sealed class TenderReviewTransformer
     private readonly Dictionary<(string Source, int Ordinal), RawRelationship> _rawRelationshipsByOrdinal = new();
     private readonly ReviewDataQualityCollector _quality;
     private readonly ReviewValueNormalizationCache _normalization = new();
-    private readonly Dictionary<IReadOnlyDictionary<string, string>, ReviewRowEvidence> _outputEvidence = new(ReferenceEqualityComparer.Instance);
 
     internal TenderReviewTransformer(XerDataStore dataStore, ResolvedTenderReviewRequest request)
     {
@@ -47,28 +46,14 @@ internal sealed class TenderReviewTransformer
         BuildRawSemanticLookups(cancellationToken);
 
         var transformer = XerTransformer.ForExportOperation(_dataStore);
-        var enhanced = new Dictionary<string, XerTable?>(StringComparer.OrdinalIgnoreCase)
-        {
-            [EnhancedTableNames.XerTask01] = ParserOperationTelemetry.Time(ParserOperationPhase.Transformation, EnhancedTableNames.XerTask01, () => transformer.Create01XerTaskTable()),
-            [EnhancedTableNames.XerProject02] = ParserOperationTelemetry.Time(ParserOperationPhase.Transformation, EnhancedTableNames.XerProject02, () => transformer.Create02XerProject()),
-            [EnhancedTableNames.XerProjWbs03] = ParserOperationTelemetry.Time(ParserOperationPhase.Transformation, EnhancedTableNames.XerProjWbs03, () => transformer.Create03XerProjWbsTable()),
-            [EnhancedTableNames.XerPredecessor06] = ParserOperationTelemetry.Time(ParserOperationPhase.Transformation, EnhancedTableNames.XerPredecessor06, () => transformer.Create06XerPredecessor(
-                new ConcurrentDictionary<string, XerTable>())),
-            [EnhancedTableNames.XerActvType07] = ParserOperationTelemetry.Time(ParserOperationPhase.Transformation, EnhancedTableNames.XerActvType07, () => transformer.Create07XerActvType()),
-            [EnhancedTableNames.XerActvCode08] = ParserOperationTelemetry.Time(ParserOperationPhase.Transformation, EnhancedTableNames.XerActvCode08, () => transformer.Create08XerActvCode()),
-            [EnhancedTableNames.XerTaskActv09] = ParserOperationTelemetry.Time(ParserOperationPhase.Transformation, EnhancedTableNames.XerTaskActv09, () => transformer.Create09XerTaskActv()),
-            [EnhancedTableNames.XerCalendar10] = ParserOperationTelemetry.Time(ParserOperationPhase.Transformation, EnhancedTableNames.XerCalendar10, () => transformer.Create10XerCalendar()),
-            [EnhancedTableNames.XerCalendarDetailed11] = ParserOperationTelemetry.Time(ParserOperationPhase.Transformation, EnhancedTableNames.XerCalendarDetailed11, () => transformer.Create11XerCalendarDetailed()),
-            [EnhancedTableNames.XerRsrc12] = ParserOperationTelemetry.Time(ParserOperationPhase.Transformation, EnhancedTableNames.XerRsrc12, () => transformer.Create12XerRsrc()),
-            [EnhancedTableNames.XerResourceDist15] = ParserOperationTelemetry.Time(ParserOperationPhase.Transformation, EnhancedTableNames.XerResourceDist15, () => transformer.Create15XerResourceDistribution())
-        };
-        cancellationToken.ThrowIfCancellationRequested();
-        ValidateTransformOutcomes(enhanced, transformer);
 
         TenderReviewTableContract taskContract = TenderReviewContract.GetTable("01_XER_TASK");
+        XerTable? taskSource = GenerateEnhancedTable(transformer, taskContract, cancellationToken);
         IReadOnlyList<TenderReviewOutputRow> taskRows = BuildTaskRows(
-            RequireEnhancedTable(enhanced, taskContract), taskContract, cancellationToken);
-        var tables = new List<TenderReviewOutputTable>
+            RequireEnhancedTable(taskSource, taskContract), taskContract, cancellationToken);
+        _quality.ReleaseTableEvidence(taskSource);
+        taskSource = null;
+        var tables = new List<TenderReviewOutputTable>(TenderReviewContract.Tables.Count)
         {
             new(taskContract, Sort(taskContract, taskRows))
         };
@@ -76,19 +61,27 @@ internal sealed class TenderReviewTransformer
         foreach (TenderReviewTableContract contract in TenderReviewContract.Tables.Skip(1))
         {
             cancellationToken.ThrowIfCancellationRequested();
-            enhanced.TryGetValue(contract.EnhancedTableName, out XerTable? source);
+            XerTable? source = GenerateEnhancedTable(transformer, contract, cancellationToken);
             IReadOnlyList<TenderReviewOutputRow> rows = source is null
                 ? Array.Empty<TenderReviewOutputRow>()
                 : BuildProjectedRows(source, contract, cancellationToken);
+            _quality.ReleaseTableEvidence(source);
             if (contract.TableName == "15_XER_RESOURCE_DISTRIBUTION")
                 rows = AggregateResourceDistribution(contract, rows, (group, message) =>
                 {
                     foreach (TenderReviewOutputRow row in group)
-                        _quality.Warn(_outputEvidence[row.Values], "REVIEW_AGGREGATION_UNAVAILABLE", message,
+                        _quality.Warn(row.Evidence, "REVIEW_AGGREGATION_UNAVAILABLE", message,
                             "monthly_quantity", row.Values["monthly_quantity"]);
-                }, (aggregate, first) => _outputEvidence[aggregate.Values] = _outputEvidence[first.Values]);
+                });
             tables.Add(new TenderReviewOutputTable(contract, Sort(contract, rows)));
         }
+
+        _rawTasks = new Dictionary<RawKey, RawTask>();
+        _rawCalendars = new Dictionary<RawKey, RawCalendar>();
+        _rawTasksByOrdinal.Clear();
+        _rawRelationshipsByOrdinal.Clear();
+        _quality.ReleaseTableEvidence(_dataStore.GetTable(TableNames.Task));
+        _quality.ReleaseTableEvidence(_dataStore.GetTable(TableNames.TaskPred));
 
         ValidateRequiredSourceCoverage(tables);
         ValidateKeysAndRelationships(tables);
@@ -305,10 +298,10 @@ internal sealed class TenderReviewTransformer
         sources.ToDictionary(source => source.SourceToken, StringComparer.Ordinal);
 
     private static XerTable RequireEnhancedTable(
-        IReadOnlyDictionary<string, XerTable?> enhanced,
+        XerTable? table,
         TenderReviewTableContract contract)
     {
-        if (!enhanced.TryGetValue(contract.EnhancedTableName, out XerTable? table) || table is null)
+        if (table is null)
             throw new TenderReviewValidationException(
                 $"Required enhanced source table '{contract.EnhancedTableName}' could not be generated. TASK, PROJECT and CALENDAR data are prerequisites.");
         return table;
@@ -320,7 +313,8 @@ internal sealed class TenderReviewTransformer
         CancellationToken cancellationToken)
     {
         using var phase = ParserOperationTelemetry.Measure(ParserOperationPhase.Transformation, "tender task projection");
-        var rows = new List<TenderReviewOutputRow>();
+        var rows = new List<TenderReviewOutputRow>(source.RowCount);
+        ReviewRowSchema schema = ReviewRowSchema.For(contract, contract.Columns, column => column.Name);
         IReadOnlyDictionary<string, int> projectionIndexes = ReviewProjectionAccess.Bind(source,
             contract.Columns, column => column.Name, column => column.SourceAliases);
         foreach (DataRow dataRow in source.Rows)
@@ -341,16 +335,17 @@ internal sealed class TenderReviewTransformer
                 _quality.Warn(evidence, "REVIEW_PROJECT_REFERENCE_INVALID",
                     $"TASK proj_id '{nativeProjectId}' does not match the source PROJECT proj_id '{tenderSource.NativeProjectId}'; the row is preserved.", "proj_id_key", reader.Get("proj_id_key"));
 
-            var values = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-            foreach (TenderReviewColumn column in contract.Columns)
+            ReviewRowValues values = schema.CreateRow();
+            for (int columnIndex = 0; columnIndex < contract.Columns.Count; columnIndex++)
             {
+                TenderReviewColumn column = contract.Columns[columnIndex];
                 string original = reader.Get(column);
                 if (column.Name is not ("ProjectCode" or "monthupdate" or "last_recalc_date" or "udf_datalake_status_date"
                     or "add_date" or "state" or "region" or "tender_status" or "filename" or "ProjectName" or "status_date" or "UpdateDate")
                     && !reader.HasColumn(column))
                     _quality.Warn(evidence, "REVIEW_SOURCE_COLUMN_MISSING",
                         "The source column is unavailable; the row is preserved with a blank projected cell.", column.Name);
-                values[column.Name] = _quality.Evaluate(evidence, column.Name, original, () =>
+                values.SetAt(columnIndex, _quality.Evaluate(evidence, column.Name, original, () =>
                 {
                     string raw = column.Name switch
                     {
@@ -374,11 +369,10 @@ internal sealed class TenderReviewTransformer
                         _ => original
                     };
                     return TenderReviewCsv.Normalize(raw, column, context, _normalization);
-                });
+                }));
             }
 
-            _outputEvidence[values] = evidence;
-            rows.Add(new TenderReviewOutputRow(tenderSource, Finalize(contract, values)));
+            rows.Add(new TenderReviewOutputRow(tenderSource, Finalize(contract, values), evidence));
         }
 
         WarnDuplicateKeys(new TenderReviewOutputTable(contract, rows), new[] { "task_code" });
@@ -395,7 +389,8 @@ internal sealed class TenderReviewTransformer
         // regardless of which raw columns its header-only input contains.
         // Required-table coverage is checked separately after projection.
         if (source.Rows.Count == 0) return Array.Empty<TenderReviewOutputRow>();
-        var rows = new List<TenderReviewOutputRow>();
+        var rows = new List<TenderReviewOutputRow>(source.RowCount);
+        ReviewRowSchema schema = ReviewRowSchema.For(contract, contract.Columns, column => column.Name);
         IReadOnlyDictionary<string, int> projectionIndexes = ReviewProjectionAccess.Bind(source,
             contract.Columns, column => column.Name, column => column.SourceAliases);
 
@@ -411,16 +406,17 @@ internal sealed class TenderReviewTransformer
             RawRelationship? relationship = contract.TableName == "06_XER_PREDECESSOR"
                 ? _rawRelationshipsByOrdinal.GetValueOrDefault((tenderSource.SourceToken, evidence.Ordinal))
                 : null;
-            var values = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-            foreach (TenderReviewColumn column in contract.Columns)
+            ReviewRowValues values = schema.CreateRow();
+            for (int columnIndex = 0; columnIndex < contract.Columns.Count; columnIndex++)
             {
+                TenderReviewColumn column = contract.Columns[columnIndex];
                 string original = reader.Get(column);
                 if (column.Name is not ("ProjectCode" or "monthupdate" or "MonthUpdate" or "last_recalc_date" or "udf_datalake_status_date"
                     or "add_date" or "state" or "region" or "tender_status")
                     && !reader.HasColumn(column))
                     _quality.Warn(evidence, "REVIEW_SOURCE_COLUMN_MISSING",
                         "The source column is unavailable; the row is preserved with a blank projected cell.", column.Name);
-                values[column.Name] = _quality.Evaluate(evidence, column.Name, original, () =>
+                values.SetAt(columnIndex, _quality.Evaluate(evidence, column.Name, original, () =>
                 {
                     string raw = column.Name switch
                     {
@@ -451,13 +447,12 @@ internal sealed class TenderReviewTransformer
                         raw = "hours";
 
                     return TenderReviewCsv.Normalize(raw, column, context, _normalization);
-                });
+                }));
             }
 
             if (contract.TableName == "02_XER_PROJECT")
                 ValidateDataDate(reader, tenderSource, context, "last_recalc_date");
-            _outputEvidence[values] = evidence;
-            rows.Add(new TenderReviewOutputRow(tenderSource, Finalize(contract, values)));
+            rows.Add(new TenderReviewOutputRow(tenderSource, Finalize(contract, values), evidence));
         }
         return rows;
     }
@@ -642,12 +637,22 @@ internal sealed class TenderReviewTransformer
         if (rows.Count < 2) return rows;
         string[] grain = { "task_id_key", "rsrc_id_key", "is_actual", "distribution_month" };
         var aggregated = new List<TenderReviewOutputRow>();
+        ReviewRowSchema schema = ReviewRowSchema.For(contract, contract.Columns, column => column.Name);
         foreach (IGrouping<string, TenderReviewOutputRow> group in rows.GroupBy(
             row => row.Source.SourceToken + "\u001f" + string.Join("\u001f", grain.Select(column => row.Values[column])),
             StringComparer.Ordinal))
         {
             TenderReviewOutputRow first = group.First();
-            var values = new Dictionary<string, string>(first.Values, StringComparer.OrdinalIgnoreCase);
+            ReviewRowValues values;
+            if (first.Values is ReviewRowValues compact)
+                values = compact.Clone();
+            else
+            {
+                values = schema.CreateRow();
+                for (int index = 0; index < contract.Columns.Count; index++)
+                    if (first.Values.TryGetValue(contract.Columns[index].Name, out string? existing))
+                        values.SetAt(index, existing);
+            }
             decimal total = 0m;
             string? failure = null;
             foreach (TenderReviewOutputRow row in group)
@@ -682,27 +687,44 @@ internal sealed class TenderReviewTransformer
                 continue;
             }
             values["monthly_quantity"] = total.ToString("G29", CultureInfo.InvariantCulture);
-            var aggregate = new TenderReviewOutputRow(first.Source, values);
+            var aggregate = new TenderReviewOutputRow(first.Source, values, first.Evidence);
             aggregatedEvidence?.Invoke(aggregate, first);
             aggregated.Add(aggregate);
         }
         return aggregated;
     }
 
-    private void ValidateTransformOutcomes(IDictionary<string, XerTable?> enhanced,
-        XerTransformer transformer)
+    private static XerTable? GenerateEnhancedTable(
+        XerTransformer transformer,
+        TenderReviewTableContract contract,
+        CancellationToken cancellationToken)
     {
-        using var phase = ParserOperationTelemetry.Measure(ParserOperationPhase.StandaloneValidation, "tender transform outcomes");
-        foreach (var pair in enhanced.ToArray())
+        string key = contract.EnhancedTableName;
+        XerTable? table = key switch
         {
-            if (pair.Value is not null) continue;
-            bool required = TenderReviewContract.Tables.Any(t => t.EnhancedTableName == pair.Key && t.SourceRequired);
+            EnhancedTableNames.XerTask01 => ParserOperationTelemetry.Time(ParserOperationPhase.Transformation, EnhancedTableNames.XerTask01, () => transformer.Create01XerTaskTable()),
+            EnhancedTableNames.XerProject02 => ParserOperationTelemetry.Time(ParserOperationPhase.Transformation, EnhancedTableNames.XerProject02, () => transformer.Create02XerProject()),
+            EnhancedTableNames.XerProjWbs03 => ParserOperationTelemetry.Time(ParserOperationPhase.Transformation, EnhancedTableNames.XerProjWbs03, () => transformer.Create03XerProjWbsTable()),
+            EnhancedTableNames.XerPredecessor06 => ParserOperationTelemetry.Time(ParserOperationPhase.Transformation, EnhancedTableNames.XerPredecessor06, () => transformer.Create06XerPredecessor(new ConcurrentDictionary<string, XerTable>())),
+            EnhancedTableNames.XerActvType07 => ParserOperationTelemetry.Time(ParserOperationPhase.Transformation, EnhancedTableNames.XerActvType07, () => transformer.Create07XerActvType()),
+            EnhancedTableNames.XerActvCode08 => ParserOperationTelemetry.Time(ParserOperationPhase.Transformation, EnhancedTableNames.XerActvCode08, () => transformer.Create08XerActvCode()),
+            EnhancedTableNames.XerTaskActv09 => ParserOperationTelemetry.Time(ParserOperationPhase.Transformation, EnhancedTableNames.XerTaskActv09, () => transformer.Create09XerTaskActv()),
+            EnhancedTableNames.XerCalendar10 => ParserOperationTelemetry.Time(ParserOperationPhase.Transformation, EnhancedTableNames.XerCalendar10, () => transformer.Create10XerCalendar()),
+            EnhancedTableNames.XerCalendarDetailed11 => ParserOperationTelemetry.Time(ParserOperationPhase.Transformation, EnhancedTableNames.XerCalendarDetailed11, () => transformer.Create11XerCalendarDetailed()),
+            EnhancedTableNames.XerRsrc12 => ParserOperationTelemetry.Time(ParserOperationPhase.Transformation, EnhancedTableNames.XerRsrc12, () => transformer.Create12XerRsrc()),
+            EnhancedTableNames.XerResourceDist15 => ParserOperationTelemetry.Time(ParserOperationPhase.Transformation, EnhancedTableNames.XerResourceDist15, () => transformer.Create15XerResourceDistribution()),
+            _ => null
+        };
+        cancellationToken.ThrowIfCancellationRequested();
+        using (ParserOperationTelemetry.Measure(ParserOperationPhase.StandaloneValidation, "tender transform outcomes"))
+        {
             // Optional absence is a normal header-only contract. A required or
             // failed transformation is recovered through the shared row-preserving
             // Core recovery path, with original source evidence in its warnings.
-            if (required || transformer.GetGenerationFailure(pair.Key) is not null)
-                enhanced[pair.Key] = transformer.RecoverEnhancedTable(pair.Key);
+            if (table is null && (contract.SourceRequired || transformer.GetGenerationFailure(key) is not null))
+                table = transformer.RecoverEnhancedTable(key);
         }
+        return table;
     }
 
     private void ValidateRequiredSourceCoverage(IReadOnlyList<TenderReviewOutputTable> tables)
@@ -780,7 +802,7 @@ internal sealed class TenderReviewTransformer
             string value = row.Values[column];
             if (allowBlank && value.Length == 0) continue;
             if (!valid.Contains(value))
-                _quality.Warn(_outputEvidence[row.Values], "REVIEW_REFERENCE_UNRESOLVED",
+                _quality.Warn(row.Evidence, "REVIEW_REFERENCE_UNRESOLVED",
                     $"{table.Contract.TableName}.{column} contains an orphan or blank key '{value}'; the row is preserved.", column, value);
         }
     }
@@ -831,14 +853,14 @@ internal sealed class TenderReviewTransformer
 
     private IReadOnlyDictionary<string, string> Finalize(
         TenderReviewTableContract contract,
-        Dictionary<string, string> values)
+        ReviewRowValues values)
     {
-        foreach (TenderReviewColumn column in contract.Columns)
+        for (int index = 0; index < contract.Columns.Count; index++)
         {
-            values.TryGetValue(column.Name, out string? raw);
+            string raw = values.GetAt(index);
             // Projection already assessed the cell. Complete the fixed contract without
             // parsing the same date/number again or reassessing rejected required cells.
-            values[column.Name] = string.IsNullOrWhiteSpace(raw) ? string.Empty : raw;
+            values.SetAt(index, string.IsNullOrWhiteSpace(raw) ? string.Empty : raw);
         }
         return values;
     }
@@ -851,7 +873,7 @@ internal sealed class TenderReviewTransformer
             bool missing = group.Any(r => columns.Any(c => string.IsNullOrWhiteSpace(r.Values[c])));
             if (!missing && group.Count() == 1) continue;
             foreach (TenderReviewOutputRow row in group)
-                _quality.Warn(_outputEvidence[row.Values], "REVIEW_KEY_AMBIGUOUS",
+                _quality.Warn(row.Evidence, "REVIEW_KEY_AMBIGUOUS",
                     "The review key is blank or duplicated; every source occurrence is preserved. Consumer key uniqueness must be repaired upstream.",
                     string.Join(',', columns), group.Key.Key);
         }

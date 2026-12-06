@@ -15,20 +15,23 @@ internal sealed class BrowserProcessingSession(Func<BrowserSource, CancellationT
     Func<BrowserSource, CancellationToken, Task<string?>>? readContentHash = null)
 {
     private readonly Dictionary<string, SourceState> _sources = new(StringComparer.Ordinal);
+    private readonly LinkedList<string> _pendingOrder = new();
     private readonly ParsedSourceCache _cache = new();
+    private long _pendingBytes;
     private XerDataStore? _standardStore;
     private string _standardSelection = string.Empty;
     private bool _running;
 
     public void Remove(string token)
     {
-        _sources.Remove(token);
+        if (_sources.Remove(token, out SourceState? removed))
+            ClearPendingBytes(removed);
         _cache.Remove(token);
         InvalidateDerived();
     }
 
     public void InvalidateDerived() { _standardStore = null; _standardSelection = string.Empty; }
-    public void Clear() { InvalidateDerived(); _sources.Clear(); _cache.Clear(); ClearTemporaryRoots(); }
+    public void Clear() { InvalidateDerived(); _sources.Clear(); _pendingOrder.Clear(); _pendingBytes = 0; _cache.Clear(); ClearTemporaryRoots(); }
 
     public async Task<BrowserResult> RunAsync(BrowserJob job,
         IProgress<ProcessingService.DetailedProgress>? progress = null, CancellationToken token = default)
@@ -49,7 +52,7 @@ internal sealed class BrowserProcessingSession(Func<BrowserSource, CancellationT
         });
         var stages = new Dictionary<string, double>(StringComparer.Ordinal);
         int hits = 0, parsed = 0;
-        MemoryStream? output = null;
+        ChunkedMemoryStream? output = null;
         try
         {
             if (job.CacheBudgetBytes is long budget) _cache.SetBudget(budget);
@@ -76,6 +79,7 @@ internal sealed class BrowserProcessingSession(Func<BrowserSource, CancellationT
                 using (ParserOperationTelemetry.Measure(ParserOperationPhase.Metadata, state.Source.Name))
                     metadata = await ProgrammeReviewXerMetadataReader.ReadProjectMetadataAsync(state.PendingBytes!, token);
                 state.DataDate = metadata.DataDate;
+                EnforcePendingBytesBudget(state);
                 stages["readHashMetadata"] = watch.Elapsed.TotalMilliseconds;
                 return Result() with { DataDate = state.DataDate?.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture),
                     MetadataWarnings = metadata.Warnings, SourceSha256 = state.Hash };
@@ -104,6 +108,8 @@ internal sealed class BrowserProcessingSession(Func<BrowserSource, CancellationT
                 // Preserve the byte/file path's retention-before-parse policy. A
                 // superseded malformed table must never enter the retained union.
                 selected = resolved.Snapshots.Select(s => byName[s.OriginalXerFilename]).ToArray();
+                if (selected.Sum(s => s.Size) > BrowserMemoryLimits.MaxTotalBytes)
+                    throw new ArgumentException("The retained browser history limit was exceeded.");
                 InvalidateDerived();
             }
             else if (job.Kind == "tender")
@@ -131,6 +137,13 @@ internal sealed class BrowserProcessingSession(Func<BrowserSource, CancellationT
                 store = _standardStore;
             else
             {
+                bool reviewOperation = programme is not null || tender is not null;
+                ISet<string>? reviewFilter = reviewOperation ? BrowserMemoryLimits.ReviewSourceTables : null;
+                long selectedTotalBytes = selected.Sum(s => s.Size);
+                bool bypassCacheForLargeReview = reviewOperation && selectedTotalBytes > BrowserMemoryLimits.MultiSourceCacheBypassBytes;
+                if (bypassCacheForLargeReview)
+                    _cache.Clear();
+
                 store = new XerDataStore();
                 XerSourceIdentity[] standardIdentities = XerSourceIdentity.CreateOrdered(selected.Select(s => s.Name).ToArray());
                 for (int index = 0; index < selected.Length; index++)
@@ -139,17 +152,20 @@ internal sealed class BrowserProcessingSession(Func<BrowserSource, CancellationT
                     BrowserSource source = selected[index];
                     SourceState state = _sources[source.SourceToken];
                     XerDataStore raw;
-                    if (_cache.TryGet(source.SourceToken, state.Hash!, out XerDataStore? cached))
+                    if (!bypassCacheForLargeReview && _cache.TryGet(source.SourceToken, state.Hash!, out XerDataStore? cached))
                     {
                         hits++;
                         raw = cached!;
+                        ClearPendingBytes(state);
                     }
                     else
                     {
                         await ReadOwnedAsync(state, token);
                         int inputIndex = index;
                         using var input = new MemoryStream(state.PendingBytes!, writable: false);
-                        raw = await new XerParser(64).ParseXerStreamAsync(input, source.Name, (percent, message) =>
+                        raw = await new XerParser(64, shareOwnedRowArrays: true,
+                            retainRowsForTables: bypassCacheForLargeReview ? BrowserMemoryLimits.ReviewSourceTables : null)
+                            .ParseXerStreamAsync(input, source.Name, (percent, message) =>
                         {
                             progress?.Report(new ProcessingService.DetailedProgress
                             {
@@ -159,8 +175,9 @@ internal sealed class BrowserProcessingSession(Func<BrowserSource, CancellationT
                             });
                         }, token);
                         token.ThrowIfCancellationRequested();
-                        _cache.Retain(source.SourceToken, state.Hash!, raw, token);
-                        state.PendingBytes = null;
+                        if (!bypassCacheForLargeReview)
+                            _cache.Retain(source.SourceToken, state.Hash!, raw, token);
+                        ClearPendingBytes(state);
                         parsed++;
                     }
                     XerSourceIdentity identity = tender is not null
@@ -170,13 +187,13 @@ internal sealed class BrowserProcessingSession(Func<BrowserSource, CancellationT
                     // immutable raw evidence are never edited by this session.
                     using (ParserOperationTelemetry.Measure(ParserOperationPhase.Merging, source.Name + ":rebind and union"))
                     {
-                        XerDataStore view = identity.ApplyTo(raw);
+                        XerDataStore view = identity.ApplyTo(raw, reviewFilter);
                         if (index == 0)
                         {
                             // This view already owns its table and row lists. An empty
                             // union would copy every wrapper a second time. Standard's
                             // source-header preflight still runs before adopting it.
-                            if (tender is null)
+                            if (tender is null && reviewFilter is null)
                                 foreach (string name in view.TableNames)
                                     XerSourceSchema.ValidateHeaders(name, view.GetTable(name)!.Headers);
                             store = view;
@@ -184,6 +201,7 @@ internal sealed class BrowserProcessingSession(Func<BrowserSource, CancellationT
                         else if (tender is not null) TenderReviewBundleService.MergeTenderStoreWithUnionSchema(store, view);
                         else store.MergeStore(view);
                     }
+                    raw = null!;
                     progress?.Report(new ProcessingService.DetailedProgress
                     {
                         Percent = (index + 1) * 70 / selected.Length, Message = $"Ready: {source.Name}",
@@ -192,6 +210,8 @@ internal sealed class BrowserProcessingSession(Func<BrowserSource, CancellationT
                     });
                     await Task.Delay(1, token);
                 }
+                if (bypassCacheForLargeReview)
+                    ClearTemporaryRoots();
             }
             stages["parseAndMerge"] = parseWatch.Elapsed.TotalMilliseconds;
             if (job.Kind is "parse" or "export") { _standardStore = store; _standardSelection = selection; }
@@ -199,7 +219,7 @@ internal sealed class BrowserProcessingSession(Func<BrowserSource, CancellationT
             if (job.Kind is not ("export" or "programme" or "tender")) throw new ArgumentException("Unknown browser processing operation.");
 
             var buildWatch = Stopwatch.StartNew();
-            output = new MemoryStream();
+            output = new ChunkedMemoryStream();
             BrowserResult result;
             if (programme is not null)
             {
@@ -233,18 +253,18 @@ internal sealed class BrowserProcessingSession(Func<BrowserSource, CancellationT
             stages["buildValidateCsvHashZip"] = buildWatch.Elapsed.TotalMilliseconds;
             token.ThrowIfCancellationRequested();
             output.Position = 0;
-            MemoryStream ready = output;
+            ChunkedMemoryStream ready = output;
             output = null;
             CapturePhases();
             return result with { ZipContent = ready, StageMilliseconds = stages, AllocatedBytes = GC.GetTotalAllocatedBytes() - allocated,
-                ManagedHeapBytes = GC.GetTotalMemory(false), ZipBytes = ready.Length, ZipBufferCapacityBytes = ready.Capacity,
+                ManagedHeapBytes = GC.GetTotalMemory(false), ZipBytes = ready.Length, ZipBufferCapacityBytes = ready.CapacityBytes,
                 SampledManagedHeapHighWaterBytes = Math.Max(sampledHeapHighWater, GC.GetTotalMemory(false)) };
         }
         finally
         {
             output?.Dispose();
             if (job.Kind != "metadata")
-                foreach (SourceState state in _sources.Values) state.PendingBytes = null;
+                foreach (SourceState state in _sources.Values) ClearPendingBytes(state);
             _running = false;
             ClearTemporaryRoots();
         }
@@ -275,7 +295,8 @@ internal sealed class BrowserProcessingSession(Func<BrowserSource, CancellationT
 
     private static void ValidateSources(BrowserJob job)
     {
-        if (job.Sources.Count is < 1 or > 24) throw new ArgumentException("Between one and 24 browser sources are required.");
+        if (job.Sources.Count is < 1 or > BrowserMemoryLimits.MaxFiles)
+            throw new ArgumentException($"Between one and {BrowserMemoryLimits.MaxFiles} browser sources are required.");
         var tokens = new HashSet<string>(StringComparer.Ordinal);
         long total = 0;
         foreach (BrowserSource source in job.Sources)
@@ -283,11 +304,12 @@ internal sealed class BrowserProcessingSession(Func<BrowserSource, CancellationT
             ArgumentException.ThrowIfNullOrWhiteSpace(source.SourceToken);
             ArgumentException.ThrowIfNullOrWhiteSpace(source.Name);
             if (!tokens.Add(source.SourceToken)) throw new ArgumentException("Source occurrence tokens must be unique.");
-            if (source.Size < 0 || source.Size > 128L * 1024 * 1024) throw new ArgumentException("The browser per-file limit was exceeded.");
+            if (source.Size < 0 || source.Size > BrowserMemoryLimits.MaxFileBytes) throw new ArgumentException("The browser per-file limit was exceeded.");
             total = checked(total + source.Size);
         }
-        if (total > 256L * 1024 * 1024) throw new ArgumentException("The browser total-file limit was exceeded.");
-        if (job.Kind is "parse" or "export" && (job.Sources.Count > 20 || job.Sources.Any(s => s.Size > 100L * 1024 * 1024)))
+        long maxTotal = job.Kind == "programme" ? BrowserMemoryLimits.MaxUploadedTotalBytes : BrowserMemoryLimits.MaxTotalBytes;
+        if (total > maxTotal) throw new ArgumentException("The browser total-file limit was exceeded.");
+        if (job.Kind is "parse" or "export" && (job.Sources.Count > BrowserMemoryLimits.MaxStandardFiles || job.Sources.Any(s => s.Size > BrowserMemoryLimits.MaxStandardFileBytes)))
             throw new ArgumentException("The Standard browser input limit was exceeded.");
     }
 
@@ -323,7 +345,40 @@ internal sealed class BrowserProcessingSession(Func<BrowserSource, CancellationT
         }
         ConfiguredHash(state.Hash ?? state.Source.SourceSha256, hash);
         state.Hash = hash;
+        ClearPendingBytes(state);
         state.PendingBytes = bytes;
+        state.PendingNode = _pendingOrder.AddLast(state.Source.SourceToken);
+        _pendingBytes += bytes.LongLength;
+    }
+
+    private void EnforcePendingBytesBudget(SourceState current)
+    {
+        if (current.PendingBytes is { } currentBytes && currentBytes.LongLength > BrowserMemoryLimits.PendingRawBytesBudget)
+        {
+            ClearPendingBytes(current);
+            return;
+        }
+        while (_pendingBytes > BrowserMemoryLimits.PendingRawBytesBudget && _pendingOrder.First is { } oldest)
+        {
+            if (_sources.TryGetValue(oldest.Value, out SourceState? evicted))
+                ClearPendingBytes(evicted);
+            else
+                _pendingOrder.RemoveFirst();
+        }
+    }
+
+    private void ClearPendingBytes(SourceState state)
+    {
+        if (state.PendingBytes is { } existing)
+        {
+            _pendingBytes -= existing.LongLength;
+            state.PendingBytes = null;
+        }
+        if (state.PendingNode is { } node)
+        {
+            _pendingOrder.Remove(node);
+            state.PendingNode = null;
+        }
     }
 
     private static string ConfiguredHash(string? expected, string actual)
@@ -360,6 +415,7 @@ internal sealed class BrowserProcessingSession(Func<BrowserSource, CancellationT
         public string? Hash { get; set; }
         public DateOnly? DataDate { get; set; }
         public byte[]? PendingBytes { get; set; }
+        public LinkedListNode<string>? PendingNode { get; set; }
     }
 }
 

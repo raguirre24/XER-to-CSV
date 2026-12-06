@@ -8,7 +8,14 @@ let inputTimings;
 try {
     const { dotnet } = await import('./_framework/dotnet.js?v=' + encodeURIComponent(version));
     const { readImmutableFile } = await import('./fileInput.js?v=' + encodeURIComponent(version));
-    const runtime = await dotnet.withDiagnosticTracing(false).create();
+    const runtime = await dotnet
+        .withDiagnosticTracing(false)
+        .withRuntimeOptions([
+            '--no-jiterpreter-traces-enabled',
+            '--no-jiterpreter-interp-entry-enabled',
+            '--no-jiterpreter-jit-call-enabled'
+        ])
+        .create();
     runtime.setModuleImports('worker-bridge', {
         async fillFile(token, destination) {
             const file = files.get(token);

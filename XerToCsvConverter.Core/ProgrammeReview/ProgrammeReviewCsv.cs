@@ -6,7 +6,8 @@ namespace XerToCsvConverter.ProgrammeReview;
 
 internal sealed record ProgrammeReviewOutputRow(
     ResolvedProgrammeReviewSnapshot Snapshot,
-    IReadOnlyDictionary<string, string> Values);
+    IReadOnlyDictionary<string, string> Values,
+    ReviewRowEvidence Evidence = default);
 
 internal sealed record ProgrammeReviewOutputTable(
     ProgrammeReviewTableContract Contract,
@@ -96,7 +97,7 @@ internal static class ProgrammeReviewCsv
             NewLine = "\r\n"
         };
 
-        string[] names = table.Contract.Columns.Select(column => column.Name).ToArray();
+        string[] names = ReviewRowSchema.For(table.Contract, table.Contract.Columns, column => column.Name).ColumnNames;
         var records = new BufferedCsvRecordWriter(writer);
         records.WriteHeader(names);
         foreach (ProgrammeReviewOutputRow row in table.Rows)

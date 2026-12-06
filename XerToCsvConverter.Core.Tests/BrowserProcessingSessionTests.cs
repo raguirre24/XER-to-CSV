@@ -408,11 +408,11 @@ public sealed class BrowserProcessingSessionTests
 
     private static Dictionary<string, byte[]> TakeFiles(BrowserResult result)
     {
-        using MemoryStream zip = Assert.IsType<MemoryStream>(result.ZipContent);
+        using ChunkedMemoryStream zip = Assert.IsType<ChunkedMemoryStream>(result.ZipContent);
         return ReadZip(zip);
     }
 
-    private static Dictionary<string, byte[]> ReadZip(MemoryStream stream)
+    private static Dictionary<string, byte[]> ReadZip(Stream stream)
     {
         stream.Position = 0;
         using var archive = new ZipArchive(stream, ZipArchiveMode.Read, leaveOpen: true);

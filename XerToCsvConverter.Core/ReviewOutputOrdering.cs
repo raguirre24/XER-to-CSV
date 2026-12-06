@@ -55,8 +55,24 @@ internal static class ReviewOutputOrdering
         for (int index = 0; index < result.Length; index++) result[index] = rows[order[index]];
         return result;
 
-        static string Join(IReadOnlyDictionary<string, string> rowValues, IReadOnlyList<string> columns) =>
-            string.Join(Separator, columns.Select(column => rowValues[column]));
+        static string Join(IReadOnlyDictionary<string, string> rowValues, IReadOnlyList<string> columns)
+        {
+            int count = columns.Count;
+            if (count == 0) return string.Empty;
+            if (count == 1) return rowValues[columns[0]] ?? string.Empty;
+            string[] rented = System.Buffers.ArrayPool<string>.Shared.Rent(count);
+            try
+            {
+                for (int i = 0; i < count; i++)
+                    rented[i] = rowValues[columns[i]] ?? string.Empty;
+                return string.Join(Separator, rented, 0, count);
+            }
+            finally
+            {
+                Array.Clear(rented, 0, count);
+                System.Buffers.ArrayPool<string>.Shared.Return(rented);
+            }
+        }
     }
 
     private struct JoinedCursor

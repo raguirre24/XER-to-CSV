@@ -33,6 +33,11 @@ internal sealed class ReviewDataQualityCollector
         return rows.TryGetValue((row.SourceToken, row.Fields), out var evidence) ? evidence : new(table, row, 0);
     }
 
+    internal void ReleaseTableEvidence(XerTable? table)
+    {
+        if (table is not null) _evidence.Remove(table);
+    }
+
     internal string Evaluate(ReviewRowEvidence evidence, string column, string raw, Func<string> calculation)
     {
         try { return calculation(); }
@@ -54,6 +59,7 @@ internal sealed class ReviewDataQualityCollector
     internal void Warn(ReviewRowEvidence evidence, string code, string message,
         string column = "", string raw = "", string? outputTableName = null)
     {
+        if (evidence.Table is null) return;
         string rawTableName = evidence.Table.Name switch
         {
             "01_XER_TASK" => "TASK", "02_XER_PROJECT" => "PROJECT", "03_XER_PROJWBS" => "PROJWBS",
@@ -93,4 +99,4 @@ internal sealed class ReviewDataQualityCollector
     }
 }
 
-internal sealed record ReviewRowEvidence(XerTable Table, DataRow Row, int Ordinal);
+internal readonly record struct ReviewRowEvidence(XerTable Table, DataRow Row, int Ordinal);
