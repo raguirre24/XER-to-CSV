@@ -2313,6 +2313,7 @@ namespace XerToCsvConverter;
 
                 var transformedRows = new DataRow[taskPredTable.RowCount];
                 int[] relationshipOrdinals = SourceOrdinals(taskPredTable);
+                var missingBaseCalendarsUsed = new ConcurrentDictionary<(string Source, string Calendar), string>();
 
 
 
@@ -2461,7 +2462,7 @@ namespace XerToCsvConverter;
                     // Calculate Free Float (passing lag in HOURS)
 
                     var assessment = AssessRelationship(sourceRow, relationshipTasks, relationshipCalendars,
-                        schedOptionsLookup, relationshipOrdinals[rowIndex], false, default);
+                        schedOptionsLookup, relationshipOrdinals[rowIndex], false, default, missingBaseCalendarsUsed);
                     string freeFloatInDays = assessment.FormattedDays;
                     if (assessment.Classification is RelationshipFloatClassification.InvalidData
                         or RelationshipFloatClassification.MissingData or RelationshipFloatClassification.Unsupported)
@@ -2530,6 +2531,8 @@ namespace XerToCsvConverter;
                 });
 
 
+
+                RecordMissingBaseCalendarWarnings(EnhancedTableNames.XerPredecessor06, calendarTable, missingBaseCalendarsUsed);
 
                 resultTable.AddRows(transformedRows);
 

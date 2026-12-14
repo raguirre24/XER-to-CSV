@@ -9,11 +9,14 @@ public sealed class P6CalendarRepository
     private readonly Dictionary<(string Source, string Calendar), ResolvedCalendar> _resolved = new();
     private readonly HashSet<(string Source, string Calendar)> _invalidIdentities = new();
     private readonly Dictionary<string, string> _sourceNames = new(StringComparer.Ordinal);
+    private readonly bool _allowMissingBaseCalendar;
     private readonly object _gate = new();
 
-    public P6CalendarRepository(XerDataStore dataStore, bool isolateInvalidIdentities = false)
+    public P6CalendarRepository(XerDataStore dataStore, bool isolateInvalidIdentities = false,
+        bool allowMissingBaseCalendar = false)
     {
         ArgumentNullException.ThrowIfNull(dataStore);
+        _allowMissingBaseCalendar = allowMissingBaseCalendar;
         XerTable? table = dataStore.GetTable("CALENDAR");
         if (table is null || table.RowCount == 0) return;
         if (!table.FieldIndexes.ContainsKey("clndr_id"))
@@ -90,14 +93,24 @@ public sealed class P6CalendarRepository
         {
             P6ParsedCalendar parsed = P6CalendarParser.Parse(raw.Data, cancellationToken);
             var exceptions = new SortedDictionary<DateTime, IReadOnlyList<P6WorkInterval>>();
+            string missingBaseId = string.Empty;
             if (raw.Parent.Length > 0)
             {
-                var parent = Resolve((raw.Source, raw.Parent), visiting, cancellationToken);
-                foreach (var pair in parent.RawExceptions) exceptions.Add(pair.Key, pair.Value);
+                var parentKey = (raw.Source, raw.Parent);
+                if (_allowMissingBaseCalendar && !_raw.ContainsKey(parentKey) && !_invalidIdentities.Contains(parentKey))
+                {
+                    missingBaseId = raw.Parent;
+                }
+                else
+                {
+                    var parent = Resolve(parentKey, visiting, cancellationToken);
+                    missingBaseId = parent.Definition.MissingBaseCalendarId;
+                    foreach (var pair in parent.RawExceptions) exceptions.Add(pair.Key, pair.Value);
+                }
             }
             foreach (var pair in parsed.Exceptions) exceptions[pair.Key] = pair.Value;
             var definition = new P6CalendarDefinition(raw.Source, raw.Id, raw.Name, raw.Type,
-                raw.Parent, raw.HoursPerDay, parsed.Week, exceptions);
+                raw.Parent, raw.HoursPerDay, parsed.Week, exceptions, missingBaseId);
             var result = new ResolvedCalendar(definition, exceptions);
             _resolved.Add(key, result);
             return result;

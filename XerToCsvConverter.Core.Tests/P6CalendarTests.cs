@@ -196,6 +196,59 @@ public sealed class P6CalendarTests
         Assert.Throws<InvalidDataException>(() => repository.Get("source", "child"));
     }
 
+    [Fact]
+    public void Missing_base_calendar_falls_back_locally_without_borrowing_other_source_when_enabled()
+    {
+        var store = Store(
+            new("base", Blob(exceptions: Exception(Monday)), Source: "other"),
+            new("child", Blob(), Parent: "base", Source: "source"));
+        var repository = new P6CalendarRepository(store, isolateInvalidIdentities: true, allowMissingBaseCalendar: true);
+
+        P6CalendarDefinition child = repository.Get("source", "child");
+        Assert.True(child.HasMissingBaseCalendar);
+        Assert.Equal("base", child.MissingBaseCalendarId);
+        Assert.True(child.CreateCalculator().IsWorkingDay(Monday));
+        Assert.Equal(8m, child.CreateCalculator().CountWorkingHours(Monday, Monday.AddDays(1)));
+    }
+
+    [Fact]
+    public void Multi_level_inheritance_preserves_present_intermediate_exceptions_and_propagates_missing_ancestor()
+    {
+        var store = Store(
+            new("mid", Blob(exceptions: Exception(Monday)), Parent: "absent"),
+            new("leaf", Blob(), Parent: "mid"));
+        var repository = new P6CalendarRepository(store, isolateInvalidIdentities: true, allowMissingBaseCalendar: true);
+
+        P6CalendarDefinition leaf = repository.Get("source", "leaf");
+        Assert.True(leaf.HasMissingBaseCalendar);
+        Assert.Equal("absent", leaf.MissingBaseCalendarId);
+        Assert.False(leaf.CreateCalculator().IsWorkingDay(Monday));
+    }
+
+    [Fact]
+    public void Allowing_missing_base_still_rejects_cycles_malformed_or_duplicate_parents_and_malformed_child()
+    {
+        var cycle = new P6CalendarRepository(
+            Store(new("a", Blob(), Parent: "b"), new("b", Blob(), Parent: "a")),
+            isolateInvalidIdentities: true, allowMissingBaseCalendar: true);
+        Assert.Throws<InvalidDataException>(() => cycle.Get("source", "a"));
+
+        var duplicateParent = new P6CalendarRepository(
+            Store(new("base", Blob()), new("base", Blob()), new("child", Blob(), Parent: "base")),
+            isolateInvalidIdentities: true, allowMissingBaseCalendar: true);
+        Assert.Throws<InvalidDataException>(() => duplicateParent.Get("source", "child"));
+
+        var malformedParent = new P6CalendarRepository(
+            Store(new("base", "not a calendar"), new("child", Blob(), Parent: "base")),
+            isolateInvalidIdentities: true, allowMissingBaseCalendar: true);
+        Assert.Throws<InvalidDataException>(() => malformedParent.Get("source", "child"));
+
+        var malformedChild = new P6CalendarRepository(
+            Store(new Calendar("child", "not a calendar", Parent: "absent")),
+            isolateInvalidIdentities: true, allowMissingBaseCalendar: true);
+        Assert.Throws<InvalidDataException>(() => malformedChild.Get("source", "child"));
+    }
+
     [Theory]
     [InlineData("")]
     [InlineData("0")]

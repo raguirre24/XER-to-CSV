@@ -16,9 +16,9 @@ public partial class XerTransformer
     private P6CalendarRepository GetResilientCalendarRepository()
     {
         if (!_shareResilientCalendarLookup)
-            return new P6CalendarRepository(_dataStore, isolateInvalidIdentities: true);
+            return new P6CalendarRepository(_dataStore, isolateInvalidIdentities: true, allowMissingBaseCalendar: true);
         lock (_resilientCalendarGate)
             return _resilientCalendarRepository ??=
-                new P6CalendarRepository(_dataStore, isolateInvalidIdentities: true);
+                new P6CalendarRepository(_dataStore, isolateInvalidIdentities: true, allowMissingBaseCalendar: true);
     }
 }

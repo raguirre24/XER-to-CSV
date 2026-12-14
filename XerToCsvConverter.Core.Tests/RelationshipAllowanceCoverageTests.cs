@@ -371,6 +371,33 @@ public sealed partial class RelationshipAssessmentTests
             OracleIntervals(OraclePattern.Continuous), predecessorIsStart: false);
     }
 
+    [Theory]
+    [InlineData("TT_Task", false, 16, "TaskCalendarMissingBaseEstimate")]
+    [InlineData("TT_Task", true, 8, "TaskCalendarMissingBaseEstimateSuspensionAdjusted")]
+    [InlineData("TT_Rsrc", false, 16, "TaskCalendarResourceMissingBaseEstimate")]
+    [InlineData("TT_Rsrc", true, 8, "TaskCalendarResourceMissingBaseEstimateSuspensionAdjusted")]
+    public void Missing_base_calendar_combines_with_resource_estimate_and_suspension_basis(
+        string taskType, bool suspended, int expectedHours, string expectedBasis)
+    {
+        var fixture = new Schedule();
+        fixture.Calendars[0]["base_clndr_id"] = "2840318";
+        fixture.Predecessor["task_type"] = taskType;
+        SetStatus(fixture.Predecessor, "TK_Active");
+        fixture.Successor["restart_date"] = "2026-01-08 08:00";
+        fixture.Successor["reend_date"] = "2026-01-09 17:00";
+        if (suspended)
+        {
+            fixture.Predecessor["suspend_date"] = "2026-01-06 10:00";
+            fixture.Predecessor["resume_date"] = "2026-01-07 10:00";
+        }
+
+        RelationshipFloatAssessment result = Assess(fixture, "CalculatedRemainingRelationship");
+        Assert.Equal(RelationshipAllowanceStatus.Estimated, result.AllowanceStatus);
+        Assert.Equal(expectedBasis, result.CalculationBasis);
+        Assert.Equal((decimal)expectedHours, result.FloatHours);
+        Assert.Contains("2840318", result.Message, StringComparison.Ordinal);
+    }
+
     private enum OraclePattern { SplitWeekdays, TenHourWeekdays, Continuous, Night }
 
     private static List<(DateTime Start, DateTime End)> OracleIntervals(OraclePattern pattern,

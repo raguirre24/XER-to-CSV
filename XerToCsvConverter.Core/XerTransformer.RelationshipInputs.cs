@@ -76,7 +76,7 @@ public partial class XerTransformer
     }
 
     private sealed record RelationshipCalendar(WorkingDayCalculator? Calculator, decimal? HoursPerDay,
-        string? Failure = null, XerRawField HoursPerDayInput = default);
+        string? Failure = null, XerRawField HoursPerDayInput = default, string MissingBaseCalendarId = "");
 
     private Dictionary<(string Source, string Calendar), RelationshipCalendar> BuildRelationshipCalendars()
     {
@@ -100,7 +100,8 @@ public partial class XerTransformer
                 var sourceRow = raw.Rows.Single(row => row.SourceToken == key.Source
                     && GetFieldValue(row.Fields, raw.FieldIndexes, FieldNames.ClndrId).Trim() == key.Calendar);
                 result.Add(key, new(calendar.CreateCalculator(), calendar.HoursPerDay,
-                    HoursPerDayInput: sourceRow.GetEvaluationField("day_hr_cnt")));
+                    HoursPerDayInput: sourceRow.GetEvaluationField("day_hr_cnt"),
+                    MissingBaseCalendarId: calendar.MissingBaseCalendarId));
             }
             catch (InvalidDataException ex)
             {

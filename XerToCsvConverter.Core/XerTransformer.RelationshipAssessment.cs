@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Collections.ObjectModel;
 using System.Globalization;
 
@@ -111,7 +112,8 @@ public partial class XerTransformer
         Dictionary<(string Source, string Task), RelationshipTask[]> tasks,
         Dictionary<(string Source, string Calendar), RelationshipCalendar> calendars,
         Dictionary<(string Source, string Project), RelationshipScheduleOptions> scheduleOptions,
-        int ordinal, bool includeEvidence, CancellationToken cancellationToken)
+        int ordinal, bool includeEvidence, CancellationToken cancellationToken,
+        ConcurrentDictionary<(string Source, string Calendar), string>? missingBaseCalendarsUsed = null)
     {
         cancellationToken.ThrowIfCancellationRequested();
         string Read(string field) => RawText(row, field);
@@ -298,6 +300,8 @@ public partial class XerTransformer
                 "UnresolvedPredecessorHoursPerDay", $"A positive predecessor hours-per-day factor is required; supplied day_hr_cnt='{predecessorCalendar.HoursPerDayInput.RawValue}'. Eight hours is not assumed.");
         WorkingDayCalculator lagCalendar = predecessorCalendar.Calculator;
         string lagKey = includeEvidence ? Key(predecessor.CalendarId) : "";
+        string lagCalendarId = predecessor.CalendarId;
+        string lagMissingBaseId = string.Empty;
         if (lagHours != 0)
         {
             if (options?.IsAmbiguous == true || !RelationshipLagCalendarPolicy.TryParse(options?.LagCalendar, out var kind))
@@ -316,11 +320,14 @@ public partial class XerTransformer
                 if (definition.Calculator is null)
                     return Invalid("InvalidLagCalendar", definition.Failure ?? "The selected lag calendar cannot be resolved.");
                 lagCalendar = definition.Calculator;
+                lagCalendarId = calendarId;
+                lagMissingBaseId = definition.MissingBaseCalendarId;
                 if (includeEvidence) lagKey = Key(calendarId);
             }
             else if (kind == RelationshipLagCalendar.TwentyFourHour)
             {
                 lagCalendar = ContinuousRelationshipCalendar;
+                lagCalendarId = string.Empty;
                 lagKey = "24Hour";
             }
         }
@@ -339,21 +346,46 @@ public partial class XerTransformer
                 from.Date.Value, to.Date.Value, lagHours, type is "PR_SS" or "PR_SF", cancellationToken);
             decimal days = hours / predecessorCalendar.HoursPerDay.Value;
             bool resourceEstimate = predecessor.Type == "TT_RSRC" || successor.Type == "TT_RSRC";
+            bool predMissingBase = predecessorCalendar.MissingBaseCalendarId.Length > 0;
+            bool lagMissingBase = lagMissingBaseId.Length > 0;
+            bool missingBaseCalendar = predMissingBase || lagMissingBase;
+            if (missingBaseCalendarsUsed is not null)
+            {
+                if (predMissingBase)
+                    missingBaseCalendarsUsed.TryAdd((row.SourceToken, predecessor.CalendarId), predecessorCalendar.MissingBaseCalendarId);
+                if (lagMissingBase)
+                    missingBaseCalendarsUsed.TryAdd((row.SourceToken, lagCalendarId), lagMissingBaseId);
+            }
+            string message = resourceEstimate
+                ? "Task-calendar estimate with a fixed successor endpoint; assigned-resource calendars, date rollups and leveling are not simulated."
+                : "Signed predecessor-working-time allowance with a fixed successor endpoint and any valid closed suspension removed from movement availability; not a reschedule or native P6 driving flag.";
+            if (missingBaseCalendar)
+            {
+                string[] missingIds = new[] { predecessorCalendar.MissingBaseCalendarId, lagMissingBaseId }
+                    .Where(id => id.Length > 0).Distinct(StringComparer.Ordinal).ToArray();
+                string baseDetail = missingIds.Length == 1
+                    ? $"Referenced base calendar '{missingIds[0]}' is absent from this XER; local calendar rules were used and unexported base-calendar exceptions cannot be verified."
+                    : $"Referenced base calendars {string.Join(", ", missingIds.Select(id => $"'{id}'"))} are absent from this XER; local calendar rules were used and unexported base-calendar exceptions cannot be verified.";
+                message = $"{message} {baseDetail}";
+            }
             return assessment with { Classification = RelationshipFloatClassification.Calculated,
-                AllowanceStatus = resourceEstimate ? RelationshipAllowanceStatus.Estimated : RelationshipAllowanceStatus.Finite,
-                CalculationBasis = (resourceEstimate, suspensionAdjusted) switch
+                AllowanceStatus = resourceEstimate || missingBaseCalendar
+                    ? RelationshipAllowanceStatus.Estimated : RelationshipAllowanceStatus.Finite,
+                CalculationBasis = (resourceEstimate, missingBaseCalendar, suspensionAdjusted) switch
                 {
-                    (true, true) => "TaskCalendarResourceEstimateSuspensionAdjusted",
-                    (true, false) => "TaskCalendarResourceEstimate",
-                    (false, true) => "TaskCalendarSuspensionAdjusted",
+                    (true, true, true) => "TaskCalendarResourceMissingBaseEstimateSuspensionAdjusted",
+                    (true, true, false) => "TaskCalendarResourceMissingBaseEstimate",
+                    (false, true, true) => "TaskCalendarMissingBaseEstimateSuspensionAdjusted",
+                    (false, true, false) => "TaskCalendarMissingBaseEstimate",
+                    (true, false, true) => "TaskCalendarResourceEstimateSuspensionAdjusted",
+                    (true, false, false) => "TaskCalendarResourceEstimate",
+                    (false, false, true) => "TaskCalendarSuspensionAdjusted",
                     _ => "TaskCalendarRemainingEndpoint"
                 },
                 ReasonCode = activeSuccessor ? type == "PR_SF" ? "CalculatedRetainedStartToFinish"
                     : "CalculatedRetainedRemainingRelationship" : "CalculatedRemainingRelationship",
                 FloatHours = hours, FloatDays = days,
-                Message = resourceEstimate
-                    ? "Task-calendar estimate with a fixed successor endpoint; assigned-resource calendars, date rollups and leveling are not simulated."
-                    : "Signed predecessor-working-time allowance with a fixed successor endpoint and any valid closed suspension removed from movement availability; not a reschedule or native P6 driving flag." };
+                Message = message };
         }
         catch (Exception ex) when (ex is InvalidDataException or ArgumentOutOfRangeException or OverflowException)
         {

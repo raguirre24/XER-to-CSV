@@ -18,6 +18,13 @@ public sealed class P6CalendarDefinition
     public string Name { get; }
     public string CalendarType { get; }
     public string BaseCalendarId { get; }
+    /// <summary>
+    /// Non-empty when this calendar (or an ancestor in its base chain) referenced a
+    /// base_clndr_id absent from the source's CALENDAR table and resolved using locally
+    /// defined rules without borrowing from other sources.
+    /// </summary>
+    public string MissingBaseCalendarId { get; }
+    public bool HasMissingBaseCalendar => MissingBaseCalendarId.Length > 0;
     public string RawHoursPerDay { get; }
     public decimal? HoursPerDay { get; }
     /// <summary>Sunday is index zero. These are actual shifts, not hours-per-period settings.</summary>
@@ -28,13 +35,15 @@ public sealed class P6CalendarDefinition
     internal P6CalendarDefinition(string sourceToken, string calendarId, string name,
         string calendarType, string baseCalendarId, string rawHoursPerDay,
         IReadOnlyList<IReadOnlyList<P6WorkInterval>> rawWeek,
-        IReadOnlyDictionary<DateTime, IReadOnlyList<P6WorkInterval>> rawExceptions)
+        IReadOnlyDictionary<DateTime, IReadOnlyList<P6WorkInterval>> rawExceptions,
+        string missingBaseCalendarId = "")
     {
         SourceToken = sourceToken;
         CalendarId = calendarId;
         Name = name;
         CalendarType = calendarType;
         BaseCalendarId = baseCalendarId;
+        MissingBaseCalendarId = missingBaseCalendarId;
         RawHoursPerDay = rawHoursPerDay;
         HoursPerDay = decimal.TryParse(rawHoursPerDay, NumberStyles.Float,
             CultureInfo.InvariantCulture, out decimal hours) && hours > 0 ? hours : null;

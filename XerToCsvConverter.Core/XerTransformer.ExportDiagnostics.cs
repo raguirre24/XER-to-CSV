@@ -14,6 +14,28 @@ public partial class XerTransformer
         _exportWarnings.GetOrAdd(tableName, _ => new()).Enqueue(XerDataQuality.CreateWarning(
             tableName, issueCode, message, sourceRow, sourceRowNumber, sourceTable, columnName, rawValue, rawRowJson));
 
+    private void RecordMissingBaseCalendarWarnings(string tableName, XerTable? calendarTable,
+        IReadOnlyDictionary<(string Source, string Calendar), string> usedMissingBases)
+    {
+        if (usedMissingBases.Count == 0 || !IsTableValid(calendarTable)) return;
+        int[] ordinals = SourceOrdinals(calendarTable);
+        var recorded = new HashSet<(string Source, string Calendar)>();
+        for (int index = 0; index < calendarTable.RowCount; index++)
+        {
+            DataRow row = calendarTable.Rows[index];
+            string id = GetFieldValue(row.Fields, calendarTable.FieldIndexes, FieldNames.ClndrId).Trim();
+            var key = (row.SourceToken, id);
+            if (!usedMissingBases.TryGetValue(key, out string? missingBaseId) || !recorded.Add(key))
+                continue;
+            string rawBaseId = GetFieldValue(row.Fields, calendarTable.FieldIndexes, "base_clndr_id").Trim();
+            string message = string.Equals(rawBaseId, missingBaseId, StringComparison.Ordinal)
+                ? $"CALENDAR '{id}' references absent base calendar '{missingBaseId}'; {tableName} resolved working time using locally defined calendar rules because unexported base-calendar exceptions cannot be verified."
+                : $"CALENDAR '{id}' inherits through base calendar '{rawBaseId}' from absent ancestor calendar '{missingBaseId}'; {tableName} resolved working time using available local/ancestor calendar rules because unexported base-calendar exceptions cannot be verified.";
+            RecordDataQualityWarning(tableName, "CALENDAR_MISSING_BASE_FALLBACK", message, row, ordinals[index],
+                TableNames.Calendar, "base_clndr_id", rawBaseId, XerDataQuality.RawRowJson(calendarTable, row));
+        }
+    }
+
     private static int[] SourceOrdinals(XerTable table)
     {
         var counts = new Dictionary<string, int>(StringComparer.Ordinal);

@@ -52,6 +52,7 @@ public partial class XerTransformer
         ResourceCurveRepository? curves = null;
         var calendarCache = new Dictionary<(string Source, string Id), (P6CalendarDefinition Definition, WorkingDayCalculator Calculator)>();
         var calendarFailures = new Dictionary<(string Source, string Id), InvalidDataException>();
+        var missingBaseCalendarsUsed = new Dictionary<(string Source, string Calendar), string>();
         // All occurrences of a duplicate assignment are ambiguous, not just the later
         // occurrence. Never distribute one arbitrarily by input order.
         var duplicateAssignments = assignments.Rows
@@ -214,6 +215,8 @@ public partial class XerTransformer
                     DataRow? methodNote = remainingPlan?.MethodCode is { } methodCode
                         ? CreateDiagnostic(methodCode, remainingPlan.MethodMessage!, null, "") : null;
                     result.AddRows(portionRows);
+                    if (definition.HasMissingBaseCalendar)
+                        missingBaseCalendarsUsed.TryAdd((source, calendarId), definition.MissingBaseCalendarId);
                     if (methodNote.HasValue) issues.Add(methodNote.Value);
                 }
                 catch (Exception ex) when (ex is InvalidDataException or OverflowException or ArgumentOutOfRangeException)
@@ -281,6 +284,8 @@ public partial class XerTransformer
                 return assignment.WithFields(values);
             }
         }
+        RecordMissingBaseCalendarWarnings(EnhancedTableNames.XerResourceDist15,
+            _dataStore.GetTable(TableNames.Calendar), missingBaseCalendarsUsed);
         _resourceDataQualityRows = issues.AsReadOnly();
         return result;
     }

@@ -578,6 +578,198 @@ public sealed partial class RelationshipAssessmentTests
     }
 
     [Fact]
+    public void Absent_base_calendar_falls_back_to_local_rules_as_estimated_and_warns_once_per_calendar()
+    {
+        var fixture = new Schedule();
+        fixture.Calendars[0]["base_clndr_id"] = "2840318";
+        fixture.Successor["restart_date"] = "2026-01-07 08:00";
+        fixture.Successor["reend_date"] = "2026-01-07 17:00";
+        fixture.Successor["early_start_date"] = "2026-01-07 08:00";
+        fixture.Successor["early_end_date"] = "2026-01-07 17:00";
+
+        XerDataStore store = fixture.Store();
+        XerTable pred = store.GetTable("TASKPRED")!;
+        string[] secondFields = pred.Rows[0].Fields.ToArray();
+        secondFields[pred.FieldIndexes["task_pred_id"]] = "R2";
+        pred.AddRow(pred.Rows[0].WithFields(secondFields));
+
+        var transformer = new XerTransformer(store);
+        IReadOnlyList<RelationshipFloatAssessment> results = transformer.AssessRelationships();
+        Assert.Equal(2, results.Count);
+        foreach (RelationshipFloatAssessment result in results)
+        {
+            Assert.Equal(RelationshipFloatClassification.Calculated, result.Classification);
+            Assert.Equal(RelationshipAllowanceStatus.Estimated, result.AllowanceStatus);
+            Assert.Equal("TaskCalendarMissingBaseEstimate", result.CalculationBasis);
+            Assert.Equal("CalculatedRemainingRelationship", result.ReasonCode);
+            Assert.Equal(8m, result.FloatHours);
+            Assert.Equal(1m, result.FloatDays);
+            Assert.Equal("1", result.FormattedDays);
+            Assert.Contains("2840318", result.Message, StringComparison.Ordinal);
+        }
+        AssertExportAgreement(transformer, results);
+
+        XerTable quality = transformer.CreateDataQualityTable();
+        DataRow warning = Assert.Single(quality.Rows, row =>
+            row.Fields[quality.FieldIndexes["issue_code"]] == "CALENDAR_MISSING_BASE_FALLBACK");
+        Assert.Equal(EnhancedTableNames.XerPredecessor06, warning.Fields[quality.FieldIndexes["table_name"]]);
+        Assert.Equal(TableNames.Calendar, warning.Fields[quality.FieldIndexes["source_table"]]);
+        Assert.Equal("base_clndr_id", warning.Fields[quality.FieldIndexes["column_name"]]);
+        Assert.Equal("2840318", warning.Fields[quality.FieldIndexes["raw_value"]]);
+    }
+
+    [Theory]
+    [InlineData("0", false)]
+    [InlineData("8", true)]
+    public void Absent_base_calendar_on_lag_calendar_affects_nonzero_lag_only(string lagHours, bool expectEstimated)
+    {
+        var fixture = new Schedule();
+        fixture.Calendars[1]["base_clndr_id"] = "9999999";
+        fixture.Options["sched_calendar_on_relationship_lag"] = "rcal_Successor";
+        fixture.Relationship["lag_hr_cnt"] = lagHours;
+        fixture.Successor["restart_date"] = "2026-01-07 08:00";
+        fixture.Successor["reend_date"] = "2026-01-07 17:00";
+        fixture.Successor["early_start_date"] = "2026-01-07 08:00";
+        fixture.Successor["early_end_date"] = "2026-01-07 17:00";
+
+        XerDataStore store = fixture.Store();
+        var transformer = new XerTransformer(store);
+        RelationshipFloatAssessment result = Assert.Single(transformer.AssessRelationships());
+        Assert.Equal(RelationshipFloatClassification.Calculated, result.Classification);
+        Assert.Equal(expectEstimated ? RelationshipAllowanceStatus.Estimated : RelationshipAllowanceStatus.Finite, result.AllowanceStatus);
+        Assert.Equal(expectEstimated ? "TaskCalendarMissingBaseEstimate" : "TaskCalendarRemainingEndpoint", result.CalculationBasis);
+        Assert.Equal(expectEstimated ? 0m : 1m, result.FloatDays);
+        AssertExportAgreement(transformer, [result]);
+
+        XerTable quality = transformer.CreateDataQualityTable();
+        int fallbackWarnings = quality.Rows.Count(row =>
+            row.Fields[quality.FieldIndexes["issue_code"]] == "CALENDAR_MISSING_BASE_FALLBACK");
+        Assert.Equal(expectEstimated ? 1 : 0, fallbackWarnings);
+    }
+
+    [Fact]
+    public async Task Absent_base_calendar_never_borrows_from_another_source_occurrence()
+    {
+        var sourceWithBase = new Schedule();
+        string tuesday = new DateTime(2026, 1, 6).ToOADate().ToString("0", CultureInfo.InvariantCulture);
+        string shifts = "(0||0(s|08:00|f|12:00)())(0||1(s|13:00|f|17:00)())";
+        string days = string.Concat(Enumerable.Range(1, 7).Select(day =>
+            $"(0||{day}()({(day is >= 2 and <= 6 ? shifts : "")}))"));
+        sourceWithBase.Calendars[2]["clndr_id"] = "BASE";
+        sourceWithBase.Calendars[2]["clndr_data"] =
+            $"(0||CalendarData()((0||DaysOfWeek()({days}))(0||Exceptions()((0||0(d|{tuesday})())))))";
+
+        var sourceMissingBase = new Schedule();
+        sourceMissingBase.Calendars[0]["base_clndr_id"] = "BASE";
+        sourceMissingBase.Successor["restart_date"] = "2026-01-07 08:00";
+        sourceMissingBase.Successor["reend_date"] = "2026-01-07 17:00";
+        sourceMissingBase.Successor["early_start_date"] = "2026-01-07 08:00";
+        sourceMissingBase.Successor["early_end_date"] = "2026-01-07 17:00";
+
+        XerDataStore store = await ParseOrdered([sourceWithBase.Xer(), sourceMissingBase.Xer()], disk: false);
+        var transformer = new XerTransformer(store);
+        IReadOnlyList<RelationshipFloatAssessment> results = transformer.AssessRelationships();
+        Assert.Equal(2, results.Count);
+        RelationshipFloatAssessment second = results[1];
+        Assert.Equal(RelationshipAllowanceStatus.Estimated, second.AllowanceStatus);
+        Assert.Equal("TaskCalendarMissingBaseEstimate", second.CalculationBasis);
+        Assert.Equal(8m, second.FloatHours);
+        Assert.Equal(1m, second.FloatDays);
+    }
+
+    [Theory]
+    [InlineData("malformed")]
+    [InlineData("duplicate")]
+    [InlineData("cyclic")]
+    public void Present_malformed_duplicate_or_cyclic_base_calendar_remains_invalid(string mode)
+    {
+        var fixture = new Schedule();
+        if (mode == "cyclic")
+        {
+            fixture.Calendars[0]["base_clndr_id"] = "C2";
+            fixture.Calendars[1]["base_clndr_id"] = "C1";
+        }
+        else
+        {
+            fixture.Calendars[0]["base_clndr_id"] = "C2";
+            if (mode == "malformed")
+                fixture.Calendars[1]["clndr_data"] = fixture.Calendars[1]["clndr_data"]
+                    .Replace("08:00", "99:00", StringComparison.Ordinal);
+        }
+
+        XerDataStore store = fixture.Store();
+        if (mode == "duplicate")
+        {
+            XerTable calendars = store.GetTable("CALENDAR")!;
+            calendars.AddRow(calendars.Rows[1]);
+        }
+
+        var transformer = new XerTransformer(store);
+        RelationshipFloatAssessment result = Assert.Single(transformer.AssessRelationships());
+        Assert.Equal(RelationshipFloatClassification.InvalidData, result.Classification);
+        Assert.Equal("InvalidPredecessorCalendar", result.ReasonCode);
+        Assert.Null(result.FloatHours);
+        Assert.Equal("", result.FormattedDays);
+        AssertExportAgreement(transformer, [result]);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Absent_base_calendar_exports_numeric_free_float_in_programme_and_tender_bundles(bool tender)
+    {
+        var fixture = new Schedule { Filename = "2601-missing-base.xer" };
+        fixture.Project["proj_short_name"] = "J5001";
+        fixture.Project["add_date"] = "2026-01-01 08:00";
+        fixture.Calendars[0]["base_clndr_id"] = "2840318";
+        fixture.Predecessor["wbs_id"] = "W1";
+        fixture.Successor["wbs_id"] = "W1";
+        fixture.Predecessor["task_name"] = "Predecessor";
+        fixture.Successor["task_name"] = "Successor";
+        fixture.Successor["restart_date"] = "2026-01-07 08:00";
+        fixture.Successor["reend_date"] = "2026-01-07 17:00";
+        fixture.Successor["early_start_date"] = "2026-01-07 08:00";
+        fixture.Successor["early_end_date"] = "2026-01-07 17:00";
+
+        string xerText = fixture.Xer()
+            + "%T\tPROJWBS\r\n%F\twbs_id\tproj_id\tparent_wbs_id\twbs_name\r\n%R\tW1\tP1\t\tRoot\r\n";
+        byte[] bytes = Encoding.UTF8.GetBytes(xerText);
+
+        byte[] predCsv;
+        XerTable quality;
+        if (tender)
+        {
+            var source = TenderReviewNamingTests.Source(0, "2601-missing-base.xer", "2026-01-31") with { SourceSha256 = null };
+            var bundle = await new XerToCsvConverter.TenderReview.TenderReviewBundleService().BuildFromXerBytesAsync(
+                TenderReviewNamingTests.Request([source]),
+                [new() { SourceToken = source.SourceToken, Content = bytes }]);
+            predCsv = bundle.Files["06_XER_PREDECESSOR.csv"];
+            quality = Assert.IsType<XerTable>(bundle.DataQualityTable);
+        }
+        else
+        {
+            var snapshot = ProgrammeReviewNamingTests.Snapshot(
+                "2601-missing-base.xer", XerToCsvConverter.ProgrammeReview.ProgrammeReviewSnapshotKind.Baseline,
+                "BL01", "2026-01-01", "2026-01-02") with { SourceSha256 = null };
+            var bundle = await new XerToCsvConverter.ProgrammeReview.ProgrammeReviewBundleService().BuildFromXerBytesAsync(
+                ProgrammeReviewNamingTests.Request([snapshot]) with { ProjectCode = "J5001" },
+                new Dictionary<string, byte[]> { ["2601-missing-base.xer"] = bytes });
+            predCsv = bundle.Files["06_XER_PREDECESSOR.csv"];
+            quality = Assert.IsType<XerTable>(bundle.DataQualityTable);
+        }
+
+        var rows = ReviewProjectNameBundleTests.ReadCsv(predCsv);
+        var row = Assert.Single(rows);
+        Assert.Equal("1", row["free_float"]);
+        Assert.Equal("Estimated", row["free_float_status"]);
+        Assert.Equal("TaskCalendarMissingBaseEstimate", row["free_float_basis"]);
+        Assert.Equal("CalculatedRemainingRelationship", row["free_float_reason"]);
+        Assert.Contains(quality.Rows, q =>
+            q.Fields[quality.FieldIndexes["table_name"]] == EnhancedTableNames.XerPredecessor06
+            && q.Fields[quality.FieldIndexes["issue_code"]] == "CALENDAR_MISSING_BASE_FALLBACK");
+    }
+
+    [Fact]
     public void Unknown_lag_calendar_token_is_invalid_and_the_evidence_is_malformed()
     {
         var fixture = new Schedule();

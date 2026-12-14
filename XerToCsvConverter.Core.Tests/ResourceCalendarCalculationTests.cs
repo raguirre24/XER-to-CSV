@@ -538,6 +538,51 @@ public sealed class ResourceCalendarCalculationTests
     }
 
     [Fact]
+    public void Missing_base_calendar_distributes_locally_reconciles_and_warns_without_borrowing()
+    {
+        XerDataStore store = BuildStore("TT_Task", "C1", "C1", "100",
+            "2026-01-29 08:00:00", "2026-02-02 17:00:00",
+            new CalendarInput("C1", "8", P6TestCalendars.WorkWeek()));
+        XerTable calendar = Assert.IsType<XerTable>(store.GetTable("CALENDAR"));
+        calendar.Rows[0].Fields[calendar.FieldIndexes["base_clndr_id"]] = "2840318";
+
+        string otherHoliday = Exception(new DateTime(2026, 1, 30));
+        string week = string.Concat(Enumerable.Range(1, 7).Select(day =>
+            Node(day.ToString(CultureInfo.InvariantCulture), "",
+                day is >= 2 and <= 6
+                    ? Node("0", "s|08:00|f|12:00") + Node("1", "s|13:00|f|17:00")
+                    : "")));
+        string otherBaseData = Node("CalendarData", "", Node("DaysOfWeek", "", week),
+            Node("Exceptions", "", otherHoliday));
+        calendar.AddRow(new DataRow(new[] { "2840318", "OtherBase", "CA_Base", "", "8", otherBaseData }, "other-source"));
+
+        var transformer = new XerTransformer(store);
+        XerTable table = Assert.IsType<XerTable>(transformer.Create15XerResourceDistribution());
+        IReadOnlyList<Dictionary<string, string>> rows = Records(table);
+
+        Assert.Collection(rows,
+            january =>
+            {
+                Assert.Equal("16.00", january["month_working_hours"]);
+                Assert.Equal("66.6667", january["monthly_quantity"]);
+            },
+            february =>
+            {
+                Assert.Equal("8.00", february["month_working_hours"]);
+                Assert.Equal("33.3333", february["monthly_quantity"]);
+            });
+        Assert.Equal(100m, rows.Sum(row => decimal.Parse(row["monthly_quantity"], CultureInfo.InvariantCulture)));
+
+        XerTable quality = transformer.CreateDataQualityTable();
+        DataRow warning = Assert.Single(quality.Rows, row =>
+            row.Fields[quality.FieldIndexes["issue_code"]] == "CALENDAR_MISSING_BASE_FALLBACK");
+        Assert.Equal(EnhancedTableNames.XerResourceDist15, warning.Fields[quality.FieldIndexes["table_name"]]);
+        Assert.Equal("", warning.Fields[quality.FieldIndexes["allocation_portion"]]);
+        Assert.Equal("", warning.Fields[quality.FieldIndexes["unallocated_remaining_quantity"]]);
+        Assert.Equal("2840318", warning.Fields[quality.FieldIndexes["raw_value"]]);
+    }
+
+    [Fact]
     public void Entire_nonworking_month_cannot_receive_rounding_residue()
     {
         XerDataStore store = ActualStore("TK_Complete", "0.0001", "0",

@@ -4,6 +4,43 @@ The shared Core parser supplies calendar calculations to Standard Enhanced,
 Programme Review and Tender Review exports. No BI report measures or Programme
 history/weekday-variance rules are changed by this correction.
 
+## Absent `base_clndr_id` local-calendar fallback (2026-12-14)
+
+Cleaned or restricted P6 XER exports can retain valid `CA_Project` / `CA_Rsrc`
+calendars whose `base_clndr_id` points to a Global calendar that was not
+exported in `%T CALENDAR`. Strict `P6CalendarRepository` callers continue to
+reject absent base calendars by default. Resilient export resolution
+(`allowMissingBaseCalendar: true`, shared by tables `06` and `15`) now resolves
+a locally valid calendar using its own `DaysOfWeek` and local `Exceptions` (plus
+any valid present intermediate ancestors) when the referenced `base_clndr_id` is
+absent from that source's `CALENDAR` table:
+
+- **Preserved strict boundaries**: Blank/malformed `clndr_data`, absent task
+  calendars, duplicate source-local calendar identities, cyclic `base_clndr_id`
+  chains, and present malformed/duplicate parent calendars still fail and remain
+  blank (`InvalidPredecessorCalendar` / `InvalidLagCalendar` /
+  `RESOURCE_CALENDAR_INVALID`). Absent base IDs are never borrowed from another
+  source occurrence.
+- **Table `06_XER_PREDECESSOR` & Relationship Audit 1.1**: Relationships whose
+  predecessor calendar (or nonzero-lag calendar) used this fallback emit their
+  calculated numeric `free_float` with `free_float_status = Estimated`, an
+  explicit basis (`TaskCalendarMissingBaseEstimate`,
+  `TaskCalendarMissingBaseEstimateSuspensionAdjusted`,
+  `TaskCalendarResourceMissingBaseEstimate`, or
+  `TaskCalendarResourceMissingBaseEstimateSuspensionAdjusted`), existing
+  `Calculated*` reason codes, and an explanation naming the absent
+  `base_clndr_id`. One deterministic `CALENDAR_MISSING_BASE_FALLBACK` warning
+  is recorded in `XER_DATA_QUALITY` per actually-used affected calendar.
+- **Table `15_XER_RESOURCE_DISTRIBUTION`**: Uses the same local-calendar
+  fallback with one `CALENDAR_MISSING_BASE_FALLBACK` general warning per used
+  calendar (blank `allocation_portion` and blank `unallocated_*_quantity`,
+  preserving exact quantity reconciliation).
+- **Table `11_XER_CALENDAR_DETAILED` & schemas**: Table 11 retains its existing
+  local weekday/exception export, `Exception - Invalid` marker row, and
+  `CALENDAR_INHERITANCE_INVALID` warning. All profile headers and versions
+  (Programme **5.0**, Tender **4.0**, Audit **1.1**, Data Quality **1.2**) are
+  unchanged.
+
 ## Relationship allowance metadata and coverage (2026-09-07)
 
 Table 06 now places `free_float_status`, `free_float_basis` and
