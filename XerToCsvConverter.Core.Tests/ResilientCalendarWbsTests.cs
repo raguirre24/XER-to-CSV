@@ -137,14 +137,47 @@ public sealed class ResilientCalendarWbsTests
     }
 
     [Fact]
-    public void Missing_base_keeps_local_week_and_explicit_exceptions_with_incomplete_inheritance_warning()
+    public void Missing_base_keeps_local_week_and_explicit_exceptions_without_invalid_marker_row()
     {
         string blob = Exceptions(P6TestCalendars.WorkWeek(), Exception(new DateTime(2026, 8, 31), ""));
         var transformer = new XerTransformer(Calendars(("C", blob, "missing")));
         XerTable table = Assert.IsType<XerTable>(transformer.Create11XerCalendarDetailed());
+        var rows = Records(table);
+        Assert.Equal(8, rows.Count);
         Assert.Equal("8", Row(table, "C", "Monday")["work_hours"]);
-        Assert.Equal("0", Assert.Single(Records(table), row => row["date"] == "2026-08-31")["work_hours"]);
-        Assert.Contains(Records(transformer.CreateDataQualityTable()), row => row["issue_code"] == "CALENDAR_INHERITANCE_INVALID");
+        Assert.Equal("0", Assert.Single(rows, row => row["date"] == "2026-08-31")["work_hours"]);
+        Assert.DoesNotContain(rows, row => row["exception_type"] == "Exception - Invalid");
+        var warning = Assert.Single(Records(transformer.CreateDataQualityTable()),
+            row => row["issue_code"] == "CALENDAR_MISSING_BASE_FALLBACK");
+        Assert.Equal("base_clndr_id", warning["column_name"]);
+        Assert.Equal("missing", warning["raw_value"]);
+    }
+
+    [Fact]
+    public void Duplicate_base_calendar_still_emits_invalid_marker_and_inheritance_invalid_warning()
+    {
+        var transformer = new XerTransformer(Calendars(
+            ("P", P6TestCalendars.WorkWeek("8"), ""),
+            ("P", P6TestCalendars.WorkWeek("10"), ""),
+            ("C", P6TestCalendars.WorkWeek("8"), "P")));
+        XerTable table = Assert.IsType<XerTable>(transformer.Create11XerCalendarDetailed());
+        var childRows = Records(table).Where(row => row["clndr_id"] == "C").ToArray();
+        Assert.Contains(childRows, row => row["date"] == "" && row["day_of_week"] == "" && row["exception_type"] == "Exception - Invalid");
+        Assert.Contains(Records(transformer.CreateDataQualityTable()),
+            row => row["issue_code"] == "CALENDAR_INHERITANCE_INVALID");
+    }
+
+    [Fact]
+    public void Multi_level_missing_base_inherits_present_ancestor_exceptions_without_invalid_marker()
+    {
+        DateTime monday = new(2026, 8, 31);
+        string mid = Exceptions(P6TestCalendars.WorkWeek(), Exception(monday, ""));
+        var transformer = new XerTransformer(Calendars(("mid", mid, "absent"), ("leaf", P6TestCalendars.WorkWeek(), "mid")));
+        XerTable table = Assert.IsType<XerTable>(transformer.Create11XerCalendarDetailed());
+        var leafRows = Records(table).Where(row => row["clndr_id"] == "leaf").ToArray();
+        Assert.Equal("0", Assert.Single(leafRows, row => row["date"] == "2026-08-31")["work_hours"]);
+        Assert.DoesNotContain(leafRows, row => row["exception_type"] == "Exception - Invalid");
+        Assert.Equal(2, Records(transformer.CreateDataQualityTable()).Count(row => row["issue_code"] == "CALENDAR_MISSING_BASE_FALLBACK"));
     }
 
     [Fact]

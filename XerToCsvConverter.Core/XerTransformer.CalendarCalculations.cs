@@ -50,7 +50,8 @@ public partial class XerTransformer
                 RecordDataQualityWarning(EnhancedTableNames.XerCalendarDetailed11, issue.Code,
                     $"CALENDAR '{id}': {issue.Message}", sourceRow, entry.Ordinal, TableNames.Calendar,
                     issue.Code == "CALENDAR_IDENTITY_INVALID" ? FieldNames.ClndrId
-                        : issue.Code.StartsWith("CALENDAR_INHERITANCE", StringComparison.Ordinal) ? "base_clndr_id" : "clndr_data",
+                        : issue.Code.StartsWith("CALENDAR_INHERITANCE", StringComparison.Ordinal)
+                          || issue.Code == "CALENDAR_MISSING_BASE_FALLBACK" ? "base_clndr_id" : "clndr_data",
                     issue.RawValue, XerDataQuality.RawRowJson(source, sourceRow));
             for (int day = 0; day < 7; day++)
                 AddCalendarRow((DayOfWeek)day, null, calendar.Week[day]);
@@ -93,17 +94,36 @@ public partial class XerTransformer
             {
                 if (parentId.Length > 0 && parentId is not ("0" or "-1"))
                 {
-                    if (!rowsByKey.TryGetValue((row.SourceToken, parentId), out var parents) || parents.Length != 1)
-                        throw new InvalidDataException($"Base calendar '{parentId}' is absent or ambiguous; inherited exceptions are unresolved.");
-                    P6ReportedCalendar parent = ResolveRaw(parents[0], visiting);
-                    var inherited = new SortedDictionary<DateTime, IReadOnlyList<P6WorkInterval>?>();
-                    foreach (var pair in parent.Exceptions) inherited.Add(pair.Key, pair.Value);
-                    foreach (var pair in own.Exceptions) inherited[pair.Key] = pair.Value;
-                    var issues = own.Issues.ToList();
-                    if (parent.UnknownExceptionDates || parent.Exceptions.Values.Any(value => value is null))
-                        issues.Add(new("CALENDAR_INHERITANCE_INCOMPLETE", $"Base calendar '{parentId}' has unresolved exception evidence; known local overrides are retained.", parentId));
-                    own = own with { Exceptions = inherited, Issues = issues,
-                        UnknownExceptionDates = own.UnknownExceptionDates || parent.UnknownExceptionDates };
+                    if (!rowsByKey.TryGetValue((row.SourceToken, parentId), out var parents))
+                    {
+                        own = own with
+                        {
+                            MissingBaseCalendarId = parentId,
+                            Issues = own.Issues.Append(new P6CalendarReportIssue(
+                                "CALENDAR_MISSING_BASE_FALLBACK",
+                                $"Base calendar '{parentId}' is absent from this XER; resolved using locally defined calendar rules because unexported base-calendar exceptions cannot be verified.",
+                                parentId)).ToArray()
+                        };
+                    }
+                    else if (parents.Length != 1)
+                        throw new InvalidDataException($"Base calendar '{parentId}' is ambiguous (duplicate CALENDAR.clndr_id); inherited exceptions are unresolved.");
+                    else
+                    {
+                        P6ReportedCalendar parent = ResolveRaw(parents[0], visiting);
+                        var inherited = new SortedDictionary<DateTime, IReadOnlyList<P6WorkInterval>?>();
+                        foreach (var pair in parent.Exceptions) inherited.Add(pair.Key, pair.Value);
+                        foreach (var pair in own.Exceptions) inherited[pair.Key] = pair.Value;
+                        var issues = own.Issues.ToList();
+                        if (parent.UnknownExceptionDates || parent.Exceptions.Values.Any(value => value is null))
+                            issues.Add(new("CALENDAR_INHERITANCE_INCOMPLETE", $"Base calendar '{parentId}' has unresolved exception evidence; known local overrides are retained.", parentId));
+                        if (parent.MissingBaseCalendarId.Length > 0)
+                            issues.Add(new("CALENDAR_MISSING_BASE_FALLBACK",
+                                $"Inherits through base calendar '{parentId}' from absent ancestor calendar '{parent.MissingBaseCalendarId}'; resolved using available local/ancestor calendar rules because unexported base-calendar exceptions cannot be verified.",
+                                parentId));
+                        own = own with { Exceptions = inherited, Issues = issues,
+                            UnknownExceptionDates = own.UnknownExceptionDates || parent.UnknownExceptionDates,
+                            MissingBaseCalendarId = parent.MissingBaseCalendarId };
+                    }
                 }
             }
             catch (InvalidDataException error)

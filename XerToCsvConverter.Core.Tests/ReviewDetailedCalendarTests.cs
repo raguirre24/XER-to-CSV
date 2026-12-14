@@ -93,7 +93,7 @@ public sealed class ReviewDetailedCalendarTests
         {
             "duplicate" => [new("C1", P6TestCalendars.WorkWeek()), new("C1", P6TestCalendars.WorkWeek("10"))],
             "blank" => [new("", P6TestCalendars.WorkWeek())],
-            "inheritance" => [new("C1", P6TestCalendars.WorkWeek(), Parent: "absent")],
+            "inheritance" => [new("C1", P6TestCalendars.WorkWeek(), Parent: "C2"), new("C2", P6TestCalendars.WorkWeek(), Parent: "C1")],
             "invalid-date-shift" => [new("C1", WithExceptions(P6TestCalendars.WorkWeek(), Exception(new(2026, 9, 7), "27:00", "28:00")))],
             _ => [new("C1", "not a valid calendar")]
         };
@@ -114,6 +114,34 @@ public sealed class ReviewDetailedCalendarTests
         Assert.NotEmpty(issues);
         Assert.All(issues, row => Assert.Equal("CALENDAR", Cell(output.Quality, row, "source_table")));
         Assert.All(issues, row => Assert.DoesNotContain("tender-source", Cell(output.Quality, row, "raw_row_json"), StringComparison.Ordinal));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Absent_base_calendar_omits_invalid_marker_row_and_records_fallback_warning(bool tender)
+    {
+        string child = WithExceptions(P6TestCalendars.WorkWeek(), Exception(new(2026, 9, 7)));
+        byte[] input = Xer(new Calendar("C1", child, Parent: "2840318"));
+        Bundle output = await Build(tender, input);
+        await AssertMatchesEnhanced(output, input, tender);
+
+        var rows = Rows(output.Files[FileName]);
+        Assert.Equal(8, rows.Length);
+        Assert.DoesNotContain(rows, row => row["exception_type"] == "Exception - Invalid");
+        Assert.All(rows, row =>
+        {
+            Assert.NotEqual("", row["day_of_week"]);
+            Assert.NotEqual("", row["work_hours"]);
+            Assert.NotEqual("", row["working_day"]);
+            Assert.NotEqual("", row["working_day_int"]);
+        });
+        Assert.Equal("0", Assert.Single(rows, row => row["date"] == "2026-09-07")["work_hours"]);
+        Assert.Contains(output.Quality.Rows, row =>
+            Cell(output.Quality, row, "table_name") == TableName
+            && Cell(output.Quality, row, "issue_code") == "CALENDAR_MISSING_BASE_FALLBACK"
+            && Cell(output.Quality, row, "column_name") == "base_clndr_id"
+            && Cell(output.Quality, row, "raw_value") == "2840318");
     }
 
     [Theory]

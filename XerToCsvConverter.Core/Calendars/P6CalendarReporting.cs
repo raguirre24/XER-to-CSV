@@ -9,7 +9,8 @@ internal sealed record P6ReportedCalendar(
     IReadOnlyList<IReadOnlyList<P6WorkInterval>?> Week,
     IReadOnlyDictionary<DateTime, IReadOnlyList<P6WorkInterval>?> Exceptions,
     IReadOnlyList<P6CalendarReportIssue> Issues,
-    bool UnknownExceptionDates = false);
+    bool UnknownExceptionDates = false,
+    string MissingBaseCalendarId = "");
 
 internal static partial class P6CalendarParser
 {
@@ -135,7 +136,7 @@ internal static class P6CalendarReportingNormalization
             if (explicitDate || effective is null || standard is null || !effective.SequenceEqual(standard))
                 exceptions.Add(date, effective);
         }
-        return new(week, exceptions, issues, raw.UnknownExceptionDates);
+        return new(week, exceptions, issues, raw.UnknownExceptionDates, raw.MissingBaseCalendarId);
     }
 
     private static IReadOnlyList<P6WorkInterval>? Combine(IReadOnlyList<P6WorkInterval>? own,

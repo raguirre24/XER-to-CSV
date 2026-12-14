@@ -35,11 +35,15 @@ absent from that source's `CALENDAR` table:
   fallback with one `CALENDAR_MISSING_BASE_FALLBACK` general warning per used
   calendar (blank `allocation_portion` and blank `unallocated_*_quantity`,
   preserving exact quantity reconciliation).
-- **Table `11_XER_CALENDAR_DETAILED` & schemas**: Table 11 retains its existing
-  local weekday/exception export, `Exception - Invalid` marker row, and
-  `CALENDAR_INHERITANCE_INVALID` warning. All profile headers and versions
-  (Programme **5.0**, Tender **4.0**, Audit **1.1**, Data Quality **1.2**) are
-  unchanged.
+- **Table `11_XER_CALENDAR_DETAILED` & schemas**: Table 11 uses the same
+  local-calendar fallback when a referenced `base_clndr_id` is absent from that
+  source's `CALENDAR` table — exporting clean `Standard` weekday and local
+  exception rows without emitting an undated `Exception - Invalid` blank marker
+  row, while recording `CALENDAR_MISSING_BASE_FALLBACK` in `XER_DATA_QUALITY`.
+  Cyclic inheritance, duplicate/ambiguous parent IDs, and malformed `clndr_data`
+  still emit `Exception - Invalid` and `CALENDAR_INHERITANCE_INVALID` /
+  structure warnings. All profile headers and versions (Programme **5.0**,
+  Tender **4.0**, Audit **1.1**, Data Quality **1.2**) are unchanged.
 
 ## Relationship allowance metadata and coverage (2026-09-07)
 
